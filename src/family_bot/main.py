@@ -1,23 +1,29 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.types import Update
+from aiogram.types import MenuButtonWebApp, Update, WebAppInfo
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 
 from family_bot.config import Settings, get_settings
 from family_bot.database import Database
-from family_bot.models import ProcessedUpdate
-from family_bot.services.cycles import seed_all_households
+from family_bot.mini import router as mini_router
+from family_bot.models import Household, Member, ProcessedUpdate
+from family_bot.services.cycles import get_current_cycle, seed_all_households
 from family_bot.services.expense_ai import ExpenseInterpreter
+from family_bot.services.plan import AnnualPlan, import_plan
 from family_bot.services.rates import RateService
 from family_bot.services.receipt_ai import ReceiptExtractor
 from family_bot.services.receipts import ReceiptService, ReceiptWorker
@@ -53,6 +59,12 @@ def create_app() -> FastAPI:
             raise RuntimeError("TELEGRAM_BOT_TOKEN is required")
         if not settings.openai_key:
             raise RuntimeError("OPENAI_API_KEY is required")
+        if settings.telegram_delivery_mode == "webhook" and not (
+            settings.telegram_webhook_url and settings.webhook_secret
+        ):
+            raise RuntimeError(
+                "Webhook mode requires TELEGRAM_WEBHOOK_URL and TELEGRAM_WEBHOOK_SECRET"
+            )
         database = Database(settings)
         bot = Bot(
             token=settings.bot_token,
@@ -88,27 +100,64 @@ def create_app() -> FastAPI:
             bot,
             rate_service,
         )
-        dispatcher.include_router(
-            build_router(
-                TelegramDependencies(
-                    settings=settings,
-                    session_factory=database.session_factory,
-                    rate_service=rate_service,
-                    receipt_service=receipt_service,
-                    expense_interpreter=expense_interpreter,
-                )
-            )
+        app.state.deps = TelegramDependencies(
+            settings=settings,
+            session_factory=database.session_factory,
+            rate_service=rate_service,
+            receipt_service=receipt_service,
+            expense_interpreter=expense_interpreter,
         )
+        dispatcher.include_router(build_router(app.state.deps))
         if settings.auto_seed:
             async with database.session_factory() as session, session.begin():
                 await seed_all_households(session, settings)
+        if settings.family_plan_file:
+            async with database.session_factory() as session, session.begin():
+                if not settings.telegram_allowed_chat_id or not settings.telegram_owner_user_id:
+                    raise RuntimeError("Configure a single household and owner before plan import")
+                household = await session.scalar(
+                    select(Household)
+                    .join(Member)
+                    .where(
+                        Household.active.is_(True),
+                        Household.telegram_chat_id == settings.telegram_allowed_chat_id,
+                        Member.telegram_user_id == settings.telegram_owner_user_id,
+                        Member.active.is_(True),
+                        Member.role == "owner",
+                    )
+                    .with_for_update()
+                )
+                if not household:
+                    raise RuntimeError("Plan import requires a household owner")
+                if not household.spending_plan:
+                    plan = AnnualPlan.model_validate_json(settings.family_plan_file.read_bytes())
+                    cycle = await get_current_cycle(
+                        session,
+                        household,
+                        datetime.now(settings.timezone).date(),
+                        settings.financial_cycle_start_day,
+                    )
+                    if cycle.status == "open":
+                        await import_plan(
+                            session, household, cycle, plan, settings.telegram_owner_user_id
+                        )
+        if settings.webapp_url:
+            try:
+                await asyncio.wait_for(
+                    bot.set_chat_menu_button(
+                        menu_button=MenuButtonWebApp(
+                            text="Бюджет", web_app=WebAppInfo(url=settings.webapp_url)
+                        )
+                    ),
+                    timeout=8,
+                )
+            except Exception as exc:
+                logger.warning("Telegram menu unavailable (%s)", type(exc).__name__)
         polling_task: asyncio.Task[None] | None = None
         if settings.telegram_delivery_mode == "webhook":
-            if not settings.telegram_webhook_url:
-                raise RuntimeError("TELEGRAM_WEBHOOK_URL is required in webhook mode")
             await bot.set_webhook(
                 settings.telegram_webhook_url,
-                secret_token=settings.webhook_secret or None,
+                secret_token=settings.webhook_secret,
                 allowed_updates=dispatcher.resolve_used_update_types(),
             )
             await dispatcher.emit_startup(bot=bot)
@@ -156,6 +205,24 @@ def create_app() -> FastAPI:
             await database.dispose()
 
     app = FastAPI(title=settings.app_name, lifespan=lifespan)
+    app.include_router(mini_router)
+    app.mount("/app", StaticFiles(directory=Path(__file__).with_name("web"), html=True), name="app")
+
+    @app.middleware("http")
+    async def private_responses(request: Request, call_next):
+        if request.url.path.startswith("/api/mini/"):
+            length = request.headers.get("content-length", "")
+            maximum = 8 * 1024 * 1024 + 32768 if request.url.path.endswith("/voice") else 65536
+            if request.method == "POST" and (not length.isdigit() or int(length) > maximum):
+                from fastapi.responses import JSONResponse
+
+                return JSONResponse({"detail": "Проверьте размер запроса."}, status_code=413)
+        response = await call_next(request)
+        if request.url.path.startswith(("/api/mini/", "/app/")):
+            response.headers["Cache-Control"] = "no-store"
+            response.headers["Referrer-Policy"] = "no-referrer"
+            response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
 
     @app.get("/health/live")
     async def live() -> dict[str, str]:
@@ -176,11 +243,14 @@ def create_app() -> FastAPI:
 
     @app.post("/telegram/webhook")
     async def telegram_webhook(request: Request) -> dict[str, bool]:
+        if settings.telegram_delivery_mode != "webhook":
+            raise HTTPException(status_code=404)
+        supplied = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+        if not settings.webhook_secret or not hmac.compare_digest(
+            supplied.encode(), settings.webhook_secret.encode()
+        ):
+            raise HTTPException(status_code=403, detail="Invalid webhook secret")
         runtime: Runtime = request.app.state.runtime
-        if runtime.settings.webhook_secret:
-            supplied = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
-            if supplied != runtime.settings.webhook_secret:
-                raise HTTPException(status_code=403, detail="Invalid webhook secret")
         payload = await request.json()
         update = Update.model_validate(payload, context={"bot": runtime.bot})
         async with runtime.database.session_factory() as session:

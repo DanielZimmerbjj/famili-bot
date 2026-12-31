@@ -6,3 +6,6 @@ __pycache__
 .ruff_cache
 receipts
 backups
+graphify-out
+*.private.json
+*.sqlite*

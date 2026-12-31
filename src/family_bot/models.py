@@ -52,6 +52,7 @@ class Household(Base, TimestampMixin):
     telegram_chat_id: Mapped[int | None] = mapped_column(BigInteger, unique=True, nullable=True)
     timezone: Mapped[str] = mapped_column(String(64), default="Asia/Bangkok")
     base_currency: Mapped[str] = mapped_column(String(3), default="KZT")
+    spending_plan: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
 
     members: Mapped[list[Member]] = relationship(back_populates="household")
@@ -121,6 +122,7 @@ class BudgetCycle(Base, TimestampMixin):
     end_date: Mapped[date] = mapped_column(Date)
     status: Mapped[str] = mapped_column(String(20), default="open")
     expected_income_kzt: Mapped[Decimal] = mapped_column(Money, default=Decimal("0"))
+    spending_limit_kzt: Mapped[Decimal | None] = mapped_column(Money, nullable=True)
     mandatory_kzt: Mapped[Decimal] = mapped_column(Money, default=Decimal("0"))
     car_target_kzt: Mapped[Decimal] = mapped_column(Money, default=Decimal("0"))
     border_run_target_kzt: Mapped[Decimal] = mapped_column(Money, default=Decimal("0"))
@@ -269,11 +271,7 @@ class ReceiptItem(Base, TimestampMixin):
     @property
     def display_line_total(self) -> Decimal:
         """Price printed on the receipt, falling back to the allocated legacy value."""
-        return (
-            self.printed_line_total
-            if self.printed_line_total is not None
-            else self.line_total
-        )
+        return self.printed_line_total if self.printed_line_total is not None else self.line_total
 
 
 class ExchangeRate(Base, TimestampMixin):
@@ -294,6 +292,7 @@ class LedgerEntry(Base, TimestampMixin):
     __tablename__ = "ledger_entries"
     __table_args__ = (
         Index("ix_ledger_cycle_type", "cycle_id", "entry_type"),
+        Index("ix_ledger_reversal", "reversal_of_id"),
         UniqueConstraint(
             "source_event_key",
             "source_item_index",
@@ -348,6 +347,18 @@ class CategoryAlias(Base, TimestampMixin):
         ForeignKey("subcategories.id", ondelete="SET NULL"), nullable=True
     )
     confirmations: Mapped[int] = mapped_column(Integer, default=1)
+
+
+class ConversationTurn(Base):
+    __tablename__ = "conversation_turns"
+    __table_args__ = (Index("ix_turn_member", "household_id", "actor_id", "created_at"),)
+
+    event_key: Mapped[str] = mapped_column(String(200), primary_key=True)
+    household_id: Mapped[str] = mapped_column(ForeignKey("households.id", ondelete="CASCADE"))
+    actor_id: Mapped[int] = mapped_column(BigInteger)
+    question: Mapped[str] = mapped_column(Text)
+    answer: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 class ProcessedUpdate(Base):

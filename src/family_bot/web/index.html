@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#f3f6f4">
+  <title>Семейный бюджет</title>
+  <link rel="stylesheet" href="/app/app.css">
+  <script src="https://telegram.org/js/telegram-web-app.js" defer></script>
+  <script src="/app/app.js" defer></script>
+</head>
+<body>
+  <header>
+    <div class="frame bar">
+      <h1>
+        <svg viewBox="0 0 40 40" width="36" height="36" aria-hidden="true">
+          <path d="M3 17q0-3 3-5L17 4q3-2 6 0l11 8q3 2 3 5v15q0 5-5 5H8q-5 0-5-5Z" fill="#103e36"/>
+          <path d="M10 18h5q7 0 7 7v5h-5q-7 0-7-7Z" fill="#9ce9bf"/>
+          <path d="M30 13v5q0 7-7 7h-3v-5q0-7 7-7Z" fill="#fff"/>
+        </svg>
+        Семейный бюджет
+      </h1>
+      <nav aria-label="Разделы" hidden></nav>
+      <button type="button" data-action="refresh" class="square refresh" aria-label="Обновить данные" title="Обновить данные" disabled></button>
+    </div>
+  </header>
+  <div class="frame">
+    <div id="notice" role="status" hidden></div>
+    <main tabindex="-1">
+      <div class="overview loading" role="status">
+        <span class="visually-hidden">Загружаем бюджет</span>
+        <div class="skeleton"></div>
+        <div class="skeleton"></div>
+      </div>
+    </main>
+  </div>
+  <dialog aria-labelledby="dialog-title"></dialog>
+  <noscript>Для работы приложения включите JavaScript.</noscript>
+</body>
+</html>

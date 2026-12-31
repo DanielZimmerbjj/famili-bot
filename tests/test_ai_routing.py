@@ -170,7 +170,7 @@ async def test_natural_report_request_returns_full_report(monkeypatch) -> None:
         )
     )
     report_builder = AsyncMock(return_value="Полный семейный отчёт")
-    monkeypatch.setattr("family_bot.telegram.handlers.build_report", report_builder)
+    monkeypatch.setattr("family_bot.services.conversation.build_report", report_builder)
     deps = SimpleNamespace(
         settings=settings,
         session_factory=factory,
@@ -246,7 +246,7 @@ async def test_conversational_largest_spend_question_returns_short_answer(
         )
     )
     full_report_builder = AsyncMock(return_value="Полный семейный отчёт")
-    monkeypatch.setattr("family_bot.telegram.handlers.build_report", full_report_builder)
+    monkeypatch.setattr("family_bot.services.conversation.build_report", full_report_builder)
     deps = SimpleNamespace(
         settings=settings,
         session_factory=factory,
@@ -335,7 +335,7 @@ async def test_specific_category_question_returns_only_that_category() -> None:
     assert len(message.replies) == 1
     assert "SIM-карты" in message.replies[0]
     assert "200 THB" in message.replies[0]
-    assert "осталось" in message.replies[0].lower()
+    assert "осталось" not in message.replies[0].lower()
     assert "расходы по категориям" not in message.replies[0]
     await engine.dispose()
 

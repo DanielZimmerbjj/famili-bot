@@ -34,8 +34,9 @@ from family_bot.models import (
     utcnow,
 )
 from family_bot.services.cycles import get_current_cycle
-from family_bot.services.ledger import allocation_and_spend, post_expense
+from family_bot.services.ledger import post_expense
 from family_bot.services.money import normalize_currency, quantize
+from family_bot.services.plan import budget_line
 from family_bot.services.rates import RateService, RateUnavailableError
 from family_bot.services.receipt_ai import (
     ExtractedItem,
@@ -638,15 +639,7 @@ class ReceiptWorker:
                         f"{format_money(per_unit)} ₸ ({rate.provider})"
                     )
             lines.append(f"Итого в учёте: <b>{format_money(receipt.total_kzt)} ₸</b>")
-            affected_category_ids = {item.category_id for item in sorted_items if item.category_id}
-            remaining_rows = await allocation_and_spend(session, receipt.cycle_id)
-            for category, limit, spent in remaining_rows:
-                if category.id not in affected_category_ids:
-                    continue
-                lines.append(
-                    f"{category.icon} {category.name}: осталось "
-                    f"<b>{format_money(limit - spent)} {category.envelope_currency}</b>"
-                )
+            lines.append(await budget_line(session, receipt.cycle_id))
             lines.append(
                 "Чек уже учтён автоматически. Неверно? Ответьте текстом или голосом: "
                 "<i>«нет, позиция 1 — молоко»</i>."

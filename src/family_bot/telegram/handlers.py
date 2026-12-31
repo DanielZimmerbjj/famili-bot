@@ -2,16 +2,22 @@ from __future__ import annotations
 
 import logging
 import re
-from collections import defaultdict
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time
+from datetime import UTC, datetime, time
 from decimal import Decimal, InvalidOperation
-from hashlib import sha256
 from html import escape
 from io import BytesIO
 
 from aiogram import F, Router
-from aiogram.types import BufferedInputFile, CallbackQuery, ErrorEvent, Message
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    ErrorEvent,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    WebAppInfo,
+)
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -21,39 +27,31 @@ from family_bot.config import Settings
 from family_bot.models import (
     AuditLog,
     BudgetCycle,
-    Category,
     CategoryAlias,
     ExchangeRate,
     Household,
-    IncomeSource,
     LedgerEntry,
     Member,
     Receipt,
-    ReceiptItem,
     SavingsGoal,
 )
+from family_bot.services.adjustments import ensure_receipt_adjustable
+from family_bot.services.conversation import process_message, rebuild_receipt_ledger
 from family_bot.services.cycles import (
     get_current_cycle,
     get_household_by_chat,
     seed_household,
 )
 from family_bot.services.expense_ai import (
-    ExpenseInterpretation,
     ExpenseInterpreter,
-    InterpretedExpenseItem,
 )
 from family_bot.services.ledger import (
-    PostedEntry,
-    allocation_and_spend,
     cycle_close_breakdown,
     get_category,
-    goal_balance,
-    post_expense,
     post_goal_contribution,
-    post_goal_expense,
-    post_income,
 )
-from family_bot.services.money import CurrencyError, normalize_currency, quantize
+from family_bot.services.money import CurrencyError, normalize_currency
+from family_bot.services.plan import totals
 from family_bot.services.rates import RateService, RateUnavailableError
 from family_bot.services.receipt_images import infer_document_image_mime
 from family_bot.services.receipts import (
@@ -132,11 +130,6 @@ CLOSE_COMMAND_RE = simple_command_pattern(
         "всё месяц закончен",
     ),
 )
-RECEIPT_CORRECTION_RE = re.compile(
-    r"(?:\bчек\w*|\bпозици\w*|\bтовар\w*|\bмагазин\w*|\breceipt\b|"
-    r"7[\s-]?(?:11|eleven)|seven[\s-]?eleven|севен[\s-]?элевен)",
-    re.IGNORECASE,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -148,14 +141,6 @@ class TelegramDependencies:
     rate_service: RateService
     receipt_service: ReceiptService
     expense_interpreter: ExpenseInterpreter
-
-
-@dataclass(frozen=True, slots=True)
-class FinancialConversationContext:
-    """Safe, human-readable references the model can use to select ledger records."""
-
-    prompt: str | None
-    entry_ids_by_ref: dict[str, str]
 
 
 def build_router(deps: TelegramDependencies) -> Router:
@@ -296,7 +281,8 @@ def build_router(deps: TelegramDependencies) -> Router:
                 )
             except Exception:
                 logger.warning("Could not update voice progress", exc_info=True)
-            await message.reply(f"❌ Не удалось обработать голосовое: {escape(str(exc))}")
+            logger.warning("Voice processing failed (%s)", type(exc).__name__)
+            await message.reply("Не удалось обработать голосовое. Проверьте историю операций.")
 
     @router.message(F.photo | F.document)
     async def receipt_upload(message: Message) -> None:
@@ -443,37 +429,10 @@ def build_router(deps: TelegramDependencies) -> Router:
                 local_now.date(),
                 deps.settings.financial_cycle_start_day,
             )
-            sources = (
-                await session.scalars(
-                    select(IncomeSource)
-                    .where(IncomeSource.household_id == household.id)
-                    .order_by(IncomeSource.created_at)
-                )
-            ).all()
-            lines = ["<b>Доходы текущего месяца</b>"]
-            total_received = Decimal("0")
-            for source in sources:
-                received = Decimal(
-                    await session.scalar(
-                        select(func.coalesce(func.sum(LedgerEntry.amount_kzt), 0)).where(
-                            LedgerEntry.cycle_id == cycle.id,
-                            LedgerEntry.income_source_id == source.id,
-                            LedgerEntry.entry_type == "income",
-                            LedgerEntry.status == "posted",
-                        )
-                    )
-                    or 0
-                )
-                total_received += received
-                marker = "✅" if received >= Decimal(source.expected_amount) else "⏳"
-                lines.append(
-                    f"{marker} {source.name}: {format_money(received)} / "
-                    f"{format_money(source.expected_amount)} ₸"
-                )
-            lines.append(
-                f"\nВсего: <b>{format_money(total_received)} / "
-                f"{format_money(cycle.expected_income_kzt)} ₸</b>"
-            )
+            received = (await totals(session, household.id, cycle.id)).get("income", Decimal(0))
+            lines = ["<b>Доходы текущего месяца</b>", f"Получено {format_money(received)} ₸"]
+            if (household.spending_plan or {}).get("income"):
+                lines.append(f"План {format_money(cycle.expected_income_kzt)} ₸")
             await session.commit()
         await message.answer("\n".join(lines), reply_markup=main_menu_keyboard())
 
@@ -495,7 +454,7 @@ def build_router(deps: TelegramDependencies) -> Router:
             await session.commit()
         await message.answer_photo(
             BufferedInputFile(payload, filename="family-budget.png"),
-            caption="Лимиты и расходы текущего финансового месяца",
+            caption="Расходы текущего финансового месяца",
             reply_markup=main_menu_keyboard(),
         )
 
@@ -505,37 +464,17 @@ def build_router(deps: TelegramDependencies) -> Router:
         if authorization is None:
             return
         household, _ = authorization
-        async with deps.session_factory() as session:
-            goal_models = (
-                await session.scalars(
-                    select(SavingsGoal).where(
-                        SavingsGoal.household_id == household.id,
-                        SavingsGoal.active.is_(True),
-                    )
-                )
-            ).all()
-            lines = ["<b>Накопления</b>"]
-            for goal in goal_models:
-                value = await goal_balance(session, household.id, goal.id)
-                if goal.goal_type == "reserve":
-                    lines.append(
-                        f"{goal.icon} {escape(goal.name)}: "
-                        f"<b>{format_money(value)} {goal.currency}</b>"
-                    )
-                elif Decimal(goal.target_amount) > 0:
-                    remaining = max(Decimal(goal.target_amount) - value, Decimal("0"))
-                    lines.append(
-                        f"{goal.icon} {goal.name}: {format_money(value)} / "
-                        f"{format_money(goal.target_amount)} {goal.currency} · "
-                        f"осталось {format_money(remaining)} {goal.currency}"
-                    )
-                else:
-                    lines.append(
-                        f"{goal.icon} {goal.name}: накоплено {format_money(value)} "
-                        f"{goal.currency} · общая стоимость не задана"
-                    )
-        await message.answer("\n".join(lines), reply_markup=main_menu_keyboard())
+        now = datetime.now(deps.settings.timezone)
+        async with deps.session_factory() as session, session.begin():
+            cycle = await get_current_cycle(
+                session, household, now.date(), deps.settings.financial_cycle_start_day
+            )
+            answer = await build_spending_answer(
+                session, household, cycle, now.date(), "current_cycle", "savings"
+            )
+        await message.answer(answer, reply_markup=main_menu_keyboard())
 
+    @router.message(F.text == "/start app")
     @router.message(F.text.regexp(HELP_COMMAND_RE))
     async def help_message(message: Message) -> None:
         authorization = await authorize_message(message, deps, notify=False)
@@ -547,6 +486,20 @@ def build_router(deps: TelegramDependencies) -> Router:
                 "1. Добавьте его в семейную Telegram-группу.\n"
                 "2. Владелец отправляет в группе <code>/setup</code>.\n"
                 "3. После этого все участники подключаются автоматически."
+            )
+            return
+        if url := deps.settings.webapp_url:
+            if message.chat.type == "private":
+                button = InlineKeyboardButton(text="Открыть бюджет", web_app=WebAppInfo(url=url))
+            else:
+                bot_info = await message.bot.get_me()
+                button = InlineKeyboardButton(
+                    text="Открыть бюджет", url=f"https://t.me/{bot_info.username}?start=app"
+                )
+            await message.answer(
+                "Запишите расход голосом или текстом, посмотрите историю и цели. "
+                "Чеки можно присылать сюда.",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[button]]),
             )
             return
         await message.answer(
@@ -599,6 +552,11 @@ def build_router(deps: TelegramDependencies) -> Router:
             )
             if receipt is None or not (1 <= item_number <= len(receipt.items)):
                 await message.reply("Чек или номер позиции не найден.")
+                return
+            try:
+                await ensure_receipt_adjustable(session, household.id, receipt.id)
+            except ValueError as exc:
+                await message.reply(escape(str(exc)))
                 return
             category = await get_category(session, household.id, category_key)
             item = sorted(receipt.items, key=lambda value: value.created_at)[item_number - 1]
@@ -822,13 +780,15 @@ def build_router(deps: TelegramDependencies) -> Router:
         if amount:
             await callback.message.reply(
                 f"✅ {format_money(amount)} ₸ перенесено в «{escape(destination_goal.name)}». "
-                f"На бордерран отложено {format_money(border_contribution)} ₸. "
-                "Месяц закрыт."
+                + (
+                    f"На бордерран отложено {format_money(border_contribution)} ₸. "
+                    if border_contribution
+                    else ""
+                )
+                + "Месяц закрыт."
             )
         else:
-            await callback.message.reply(
-                "✅ Месяц закрыт. После обязательств и бордеррана свободного остатка нет."
-            )
+            await callback.message.reply("✅ Месяц закрыт. Свободного остатка нет.")
 
     @router.callback_query(F.data.startswith("receipt:"))
     async def receipt_callback(callback: CallbackQuery) -> None:
@@ -909,6 +869,11 @@ def build_router(deps: TelegramDependencies) -> Router:
                 await callback.message.reply("🗑 Чек пропущен и больше не блокирует месяц.")
                 return
             if action == "delete":
+                try:
+                    await ensure_receipt_adjustable(session, household.id, receipt.id)
+                except ValueError as exc:
+                    await callback.answer(str(exc), show_alert=True)
+                    return
                 await session.execute(
                     update(LedgerEntry)
                     .where(LedgerEntry.receipt_id == receipt.id, LedgerEntry.status == "posted")
@@ -1081,12 +1046,7 @@ async def prompt_cycle_close(
 
     goal_options = [(goal.id, goal.name, goal.icon) for goal in goals]
     if amount:
-        text = (
-            f"💰 Можно отложить: <b>{format_money(amount)} ₸</b>.\n"
-            f"Обязательства: {format_money(breakdown.mandatory_reserved_kzt)} ₸. "
-            f"Бордерран: {format_money(breakdown.border_contribution_kzt)} ₸.\n\n"
-            "Куда переложить остаток?"
-        )
+        text = f"💰 Можно отложить: <b>{format_money(amount)} ₸</b>.\nКуда переложить остаток?"
     else:
         text = "💰 Свободного остатка для переноса нет. Месяц можно закрыть без пополнения целей."
     await message.reply(
@@ -1107,1095 +1067,19 @@ async def handle_natural_operation(
     user_id: int,
     text: str,
 ) -> None:
-    local_now = datetime.now(deps.settings.timezone)
-    message_chat = getattr(getattr(message, "chat", None), "id", None)
-    message_chat = message_chat or household.telegram_chat_id or 0
-    message_id = getattr(message, "message_id", id(message))
-    source_event_key = f"message:{message_chat}:{message_id}"
+    key = f"message:{message.chat.id}:{message.message_id}"
     try:
-        async with deps.session_factory() as session:
-            already_recorded = await session.scalar(
-                select(LedgerEntry.id)
-                .where(LedgerEntry.source_event_key == source_event_key)
-                .limit(1)
-            )
-            if already_recorded is not None:
-                await message.reply("ℹ️ Это сообщение уже учтено. Повторно ничего не записываю.")
-                return
-            category_models = (
-                await session.scalars(
-                    select(Category).where(
-                        Category.household_id == household.id,
-                        Category.active.is_(True),
-                    )
-                )
-            ).all()
-            goal_models = (
-                await session.scalars(
-                    select(SavingsGoal).where(
-                        SavingsGoal.household_id == household.id,
-                        SavingsGoal.active.is_(True),
-                    )
-                )
-            ).all()
-            financial_context = await recent_financial_context(session, household.id)
-        categories = {category.key: category.name for category in category_models}
-        category_by_key = {category.key: category for category in category_models}
-        goals = {
-            goal.key: (f"{goal.name}; target={format_money(goal.target_amount)} {goal.currency}")
-            for goal in goal_models
-        }
-        goal_by_key = {goal.key: goal for goal in goal_models}
-        interpretation = await deps.expense_interpreter.interpret(
-            text,
-            categories,
-            previous_context=financial_context.prompt,
-            goals=goals,
-        )
-        if interpretation.overall_confidence < 0.55:
-            await message.reply(
-                "🤔 Не уверен, что правильно понял сообщение. Ничего не записал — "
-                "уточните операцию, сумму и валюту."
-            )
-            return
-        if interpretation.kind == "correction":
-            target_ref = (interpretation.target_entry_ref or "T1").strip().upper()
-            target_entry_id = financial_context.entry_ids_by_ref.get(target_ref)
-            if interpretation.target_entry_ref and target_entry_id is None:
-                await message.reply(
-                    escape(
-                        interpretation.assistant_reply
-                        or "Не нашёл указанную операцию среди последних. "
-                        "Назовите сумму, магазин или время операции."
-                    )
-                )
-                return
-            await correct_financial_operation(
-                message,
-                deps,
-                household,
-                user_id,
-                text,
-                interpretation=interpretation,
-                source_event_key=source_event_key,
-                target_entry_id=target_entry_id,
-            )
-            return
-        if interpretation.kind == "other":
-            reply = interpretation.assistant_reply or (
-                "Я не увидел здесь финансового действия. Ничего не записал. "
-                "Скажите свободной фразой, "
-                "что записать, исправить или показать."
-            )
-            await message.reply(f"💬 {escape(reply)}")
-            return
-        if interpretation.kind == "report":
-            async with deps.session_factory() as session:
-                cycle = await get_current_cycle(
-                    session,
-                    household,
-                    local_now.date(),
-                    deps.settings.financial_cycle_start_day,
-                )
-                report_focus = interpretation.report_focus or "full"
-                report_category_key = interpretation.report_category_key
-                if report_category_key and report_category_key not in category_by_key:
-                    await message.reply(
-                        "Не нашёл такую статью расходов. Назовите категорию так, "
-                        "как она указана в бюджете."
-                    )
-                    return
-                if report_focus == "full" and not report_category_key:
-                    report = await build_report(
-                        session,
-                        deps.rate_service,
-                        household,
-                        cycle,
-                        local_now.date(),
-                    )
-                else:
-                    report = await build_spending_answer(
-                        session,
-                        household,
-                        cycle,
-                        local_now.date(),
-                        interpretation.report_period or "current_cycle",
-                        report_focus,
-                        report_category_key,
-                    )
-                await session.commit()
-            await message.reply(report, reply_markup=main_menu_keyboard())
-            return
-        if not interpretation.items:
-            raise ValueError("нейросеть определила тип операции, но не вернула сумму")
-
-        async with deps.session_factory() as session, session.begin():
-            cycle = await get_current_cycle(
-                session,
-                household,
-                local_now.date(),
-                deps.settings.financial_cycle_start_day,
-            )
-            if cycle.status != "open":
-                raise ValueError(
-                    "финансовый месяц уже закрыт; новую операцию можно записать "
-                    "после начала следующего цикла"
-                )
-            if interpretation.kind == "expense":
-                posted_expenses: list[tuple[PostedEntry, Category]] = []
-                for item_index, item in enumerate(interpretation.items):
-                    if (
-                        item.amount is None
-                        or item.currency is None
-                        or item.category_key not in category_by_key
-                    ):
-                        raise ValueError("не хватает суммы, валюты или категории")
-                    category = category_by_key[item.category_key]
-                    description = (item.description or "").strip()
-                    if not description:
-                        description = (
-                            f"Покупка в {interpretation.merchant}"
-                            if interpretation.merchant
-                            else category.name
-                        )
-                    posted = await post_expense(
-                        session,
-                        deps.rate_service,
-                        household,
-                        cycle,
-                        category,
-                        Decimal(str(item.amount)),
-                        normalize_currency(item.currency),
-                        description,
-                        local_now,
-                        user_id,
-                        source_event_key=source_event_key,
-                        source_item_index=item_index,
-                    )
-                    posted_expenses.append((posted, category))
-                response = await build_expense_response(session, cycle.id, posted_expenses)
-            elif interpretation.kind == "income":
-                lines = ["✅ <b>Доход записан</b>"]
-                for item_index, item in enumerate(interpretation.items):
-                    if item.amount is None or item.currency is None or not item.description:
-                        raise ValueError("не хватает описания дохода, суммы или валюты")
-                    posted = await post_income(
-                        session,
-                        deps.rate_service,
-                        household,
-                        cycle,
-                        Decimal(str(item.amount)),
-                        normalize_currency(item.currency),
-                        item.description,
-                        local_now,
-                        user_id,
-                        source_event_key=source_event_key,
-                        source_item_index=item_index,
-                    )
-                    source = (
-                        await session.get(IncomeSource, posted.entry.income_source_id)
-                        if posted.entry.income_source_id
-                        else None
-                    )
-                    lines.append(
-                        f"• {escape(item.description)}: "
-                        f"{format_money(posted.entry.original_amount)} "
-                        f"{posted.entry.original_currency} → "
-                        f"<b>{format_money(posted.entry.amount_kzt)} ₸</b>"
-                        f"{f' · {escape(source.name)}' if source else ''}"
-                    )
-                response = "\n".join(lines)
-            elif interpretation.kind in {
-                "goal_contribution",
-                "goal_expense",
-                "goal_target",
-                "goal_update",
-            }:
-                heading = (
-                    "✅ <b>Добавлено в накопления</b>"
-                    if interpretation.kind == "goal_contribution"
-                    else (
-                        "✅ <b>Списано из накоплений</b>"
-                        if interpretation.kind == "goal_expense"
-                        else "✅ <b>Цель обновлена</b>"
-                    )
-                )
-                lines = [heading]
-                for item_index, item in enumerate(interpretation.items):
-                    if interpretation.kind == "goal_update":
-                        goal = await load_existing_savings_goal(
-                            session,
-                            household,
-                            item,
-                            goal_by_key,
-                        )
-                        old_name = goal.name
-                        new_name = (item.new_goal_name or "").strip()
-                        changed = False
-                        if new_name and new_name.casefold() != old_name.casefold():
-                            normalized_name = " ".join(new_name.casefold().split())
-                            duplicate = next(
-                                (
-                                    existing
-                                    for existing in goal_by_key.values()
-                                    if existing.id != goal.id
-                                    and " ".join(existing.name.casefold().split())
-                                    == normalized_name
-                                ),
-                                None,
-                            )
-                            if duplicate is not None:
-                                raise ValueError(
-                                    f"цель «{new_name}» уже существует; уточните, "
-                                    "какую из целей изменить"
-                                )
-                            goal.name = new_name[:160]
-                            changed = True
-                        if item.target_amount is not None:
-                            await update_goal_target(
-                                session,
-                                deps.rate_service,
-                                goal,
-                                item,
-                                local_now.date(),
-                            )
-                            changed = True
-                        if not changed:
-                            raise ValueError("не понял новое название или новую стоимость цели")
-                        balance = await goal_balance(session, household.id, goal.id)
-                        target = Decimal(goal.target_amount)
-                        remaining = max(target - balance, Decimal("0"))
-                        title = (
-                            f"{escape(old_name)} → <b>{escape(goal.name)}</b>"
-                            if old_name != goal.name
-                            else f"<b>{escape(goal.name)}</b>"
-                        )
-                        lines.append(
-                            f"• {goal.icon} {title}: цель "
-                            f"{format_money(target)} ₸ · накоплено "
-                            f"{format_money(balance)} ₸ · осталось "
-                            f"{format_money(remaining)} ₸"
-                        )
-                        continue
-                    goal = await resolve_savings_goal(
-                        session,
-                        deps.rate_service,
-                        household,
-                        item,
-                        goal_by_key,
-                        local_now.date(),
-                    )
-                    if interpretation.kind == "goal_target":
-                        if item.target_amount is None:
-                            raise ValueError("не хватает общей стоимости цели")
-                        balance = await goal_balance(session, household.id, goal.id)
-                        remaining = max(
-                            Decimal(goal.target_amount) - balance,
-                            Decimal("0"),
-                        )
-                        lines.append(
-                            f"• {goal.icon} {escape(goal.name)}: "
-                            f"{format_money(balance)} / "
-                            f"<b>{format_money(goal.target_amount)} ₸</b> · "
-                            f"осталось {format_money(remaining)} ₸"
-                        )
-                        continue
-                    if item.amount is None or item.currency is None:
-                        raise ValueError("не хватает суммы или валюты")
-                    amount = Decimal(str(item.amount))
-                    currency = normalize_currency(item.currency)
-                    if interpretation.kind == "goal_contribution":
-                        posted = await post_goal_contribution(
-                            session,
-                            deps.rate_service,
-                            household,
-                            cycle,
-                            goal.key,
-                            amount,
-                            currency,
-                            local_now,
-                            user_id,
-                            source_event_key=source_event_key,
-                            source_item_index=item_index,
-                        )
-                    else:
-                        posted = await post_goal_expense(
-                            session,
-                            deps.rate_service,
-                            household,
-                            cycle,
-                            goal.key,
-                            amount,
-                            currency,
-                            item.description or f"Расход из цели «{goal.name}»",
-                            local_now,
-                            user_id,
-                            source_event_key=source_event_key,
-                            source_item_index=item_index,
-                        )
-                    balance = await goal_balance(session, household.id, goal.id)
-                    target = Decimal(goal.target_amount)
-                    if target > 0:
-                        remaining = max(target - balance, Decimal("0"))
-                        progress = (
-                            f"накоплено {format_money(balance)} / "
-                            f"{format_money(target)} ₸ · осталось "
-                            f"{format_money(remaining)} ₸"
-                        )
-                    else:
-                        progress = (
-                            f"накоплено {format_money(balance)} ₸ · напишите общую стоимость цели"
-                        )
-                    lines.append(
-                        f"• {goal.icon} {escape(goal.name)}: "
-                        f"{format_money(posted.entry.original_amount)} "
-                        f"{posted.entry.original_currency} → "
-                        f"<b>{format_money(posted.entry.amount_kzt)} ₸</b> · {progress}"
-                    )
-                response = "\n".join(lines)
-            else:
-                raise ValueError("неизвестный тип финансовой операции")
-        await message.reply(response, reply_markup=main_menu_keyboard())
+        answer = await process_message(deps, household, user_id, text, key, telegram=True)
     except RateUnavailableError:
-        await message.reply(
-            "Не нашёл официальный курс. Операция не проведена. Владелец может задать "
-            "курс: <code>/rate XXX курс_к_тенге номинал</code>."
-        )
+        answer = "Не нашёл официальный курс. Операция не проведена."
     except (CurrencyError, InvalidOperation, ValueError) as exc:
-        await message.reply(f"Не удалось провести операцию: {escape(str(exc))}")
+        answer = f"Не удалось провести операцию. {escape(str(exc))}"
     except IntegrityError:
-        await message.reply("ℹ️ Это сообщение уже учтено. Повторно ничего не записываю.")
-    except Exception:
-        await message.reply("❌ Нейросеть не смогла разобрать сообщение. Операция не проведена.")
-
-
-def custom_goal_key(name: str) -> str:
-    normalized = " ".join(name.casefold().split())
-    return f"custom_{sha256(normalized.encode()).hexdigest()[:16]}"
-
-
-async def resolve_savings_goal(
-    session: AsyncSession,
-    rate_service: RateService,
-    household: Household,
-    item: InterpretedExpenseItem,
-    goal_by_key: dict[str, SavingsGoal],
-    on_date: date,
-) -> SavingsGoal:
-    candidate = find_existing_savings_goal(item, goal_by_key)
-    goal = None
-    if candidate is not None:
-        goal = await session.scalar(
-            select(SavingsGoal).where(
-                SavingsGoal.id == candidate.id,
-                SavingsGoal.household_id == household.id,
-                SavingsGoal.active.is_(True),
-            )
-        )
-    requested_name = (item.goal_name or "").strip()
-    if goal is None:
-        requested_name = requested_name or (item.goal_key or "").strip()
-        if not requested_name:
-            raise ValueError("не понял название цели накопления")
-        key = custom_goal_key(requested_name)
-        goal = await session.scalar(
-            select(SavingsGoal).where(
-                SavingsGoal.household_id == household.id,
-                SavingsGoal.key == key,
-            )
-        )
-        if goal is None:
-            goal = SavingsGoal(
-                household_id=household.id,
-                key=key,
-                name=requested_name[:160],
-                icon="🎯",
-                goal_type="goal",
-                target_amount=Decimal("0"),
-                monthly_target=Decimal("0"),
-                currency="KZT",
-            )
-            session.add(goal)
-            await session.flush()
-        else:
-            goal.active = True
-        goal_by_key[goal.key] = goal
-
-    if item.target_amount is not None:
-        await update_goal_target(session, rate_service, goal, item, on_date)
-    return goal
-
-
-def find_existing_savings_goal(
-    item: InterpretedExpenseItem,
-    goal_by_key: dict[str, SavingsGoal],
-) -> SavingsGoal | None:
-    goal = goal_by_key.get(item.goal_key or "")
-    requested_name = (item.goal_name or "").strip()
-    if goal is not None or not requested_name:
-        return goal
-    normalized_name = " ".join(requested_name.casefold().split())
-    return next(
-        (
-            existing
-            for existing in goal_by_key.values()
-            if " ".join(existing.name.casefold().split()) == normalized_name
-        ),
-        None,
-    )
-
-
-async def load_existing_savings_goal(
-    session: AsyncSession,
-    household: Household,
-    item: InterpretedExpenseItem,
-    goal_by_key: dict[str, SavingsGoal],
-) -> SavingsGoal:
-    candidate = find_existing_savings_goal(item, goal_by_key)
-    if candidate is None:
-        requested = (item.goal_name or item.goal_key or "").strip()
-        suffix = f" «{requested}»" if requested else ""
-        raise ValueError(
-            f"не нашёл существующую цель{suffix}; назовите её так, как она указана "
-            "в разделе «Накопления»"
-        )
-    goal = await session.scalar(
-        select(SavingsGoal).where(
-            SavingsGoal.id == candidate.id,
-            SavingsGoal.household_id == household.id,
-            SavingsGoal.active.is_(True),
-        )
-    )
-    if goal is None:
-        raise ValueError("существующая цель больше недоступна")
-    return goal
-
-
-async def update_goal_target(
-    session: AsyncSession,
-    rate_service: RateService,
-    goal: SavingsGoal,
-    item: InterpretedExpenseItem,
-    on_date: date,
-) -> None:
-    if item.target_amount is None:
-        return
-    target_currency = normalize_currency(item.target_currency or "KZT")
-    target_quote = await rate_service.get_quote(session, target_currency, on_date)
-    goal.target_amount = target_quote.to_kzt(Decimal(str(item.target_amount)))
-    goal.currency = "KZT"
-
-
-async def recent_financial_context(
-    session: AsyncSession,
-    household_id: str,
-) -> FinancialConversationContext:
-    entries = (
-        await session.scalars(
-            select(LedgerEntry)
-            .where(
-                LedgerEntry.household_id == household_id,
-                LedgerEntry.entry_type.in_(("expense", "income")),
-                LedgerEntry.status == "posted",
-            )
-            .order_by(LedgerEntry.created_at.desc(), LedgerEntry.id.desc())
-            .limit(40)
-        )
-    ).all()
-    if not entries:
-        return FinancialConversationContext(prompt=None, entry_ids_by_ref={})
-
-    categories = (
-        await session.scalars(select(Category).where(Category.household_id == household_id))
-    ).all()
-    category_keys = {category.id: category.key for category in categories}
-    receipt_ids = {entry.receipt_id for entry in entries if entry.receipt_id}
-    receipts = (
-        (
-            await session.scalars(
-                select(Receipt)
-                .where(Receipt.id.in_(receipt_ids))
-                .options(selectinload(Receipt.items))
-            )
-        ).all()
-        if receipt_ids
-        else []
-    )
-    receipts_by_id = {receipt.id: receipt for receipt in receipts}
-
-    lines: list[str] = []
-    entry_ids_by_ref: dict[str, str] = {}
-    seen_receipts: set[str] = set()
-    for entry in entries:
-        if len(lines) >= 12:
-            break
-        if entry.receipt_id and entry.receipt_id in seen_receipts:
-            continue
-        ref = f"T{len(lines) + 1}"
-        entry_ids_by_ref[ref] = entry.id
-        if not entry.receipt_id:
-            category = category_keys.get(entry.category_id, "none")
-            lines.append(
-                f"{ref} | {entry.entry_type} | {entry.description} | "
-                f"{format_money(entry.original_amount)} {entry.original_currency} | "
-                f"category={category} | at={entry.occurred_at.isoformat()}"
-            )
-            continue
-
-        seen_receipts.add(entry.receipt_id)
-        receipt = receipts_by_id.get(entry.receipt_id)
-        if receipt is None:
-            lines.append(
-                f"{ref} | expense receipt | {entry.description} | "
-                f"{format_money(entry.original_amount)} {entry.original_currency} | "
-                f"category={category_keys.get(entry.category_id, 'unknown')} | "
-                f"at={entry.occurred_at.isoformat()}"
-            )
-            continue
-        items = sorted(receipt.items, key=lambda item: item.created_at)
-        item_context = "; ".join(
-            f"{index}. {item.display_name} "
-            f"{format_money(item.display_line_total)} "
-            f"category={category_keys.get(item.category_id, 'unknown')}"
-            for index, item in enumerate(items, 1)
-        )
-        lines.append(
-            f"{ref} | expense receipt | merchant={receipt.merchant or 'unknown'} | "
-            f"total={format_money(receipt.original_total or entry.original_amount)} "
-            f"{receipt.original_currency or entry.original_currency} | "
-            f"items=[{item_context}] | at={entry.occurred_at.isoformat()}"
-        )
-    return FinancialConversationContext(
-        prompt="\n".join(lines),
-        entry_ids_by_ref=entry_ids_by_ref,
-    )
-
-
-async def build_expense_response(
-    session: AsyncSession,
-    cycle_id: str,
-    posted_items: list[tuple[PostedEntry, Category]],
-) -> str:
-    remaining_by_category = {
-        category.id: (limit - spent, category.envelope_currency)
-        for category, limit, spent in await allocation_and_spend(session, cycle_id)
-    }
-    lines = ["✅ <b>Расход записан</b>"]
-    for posted, category in posted_items:
-        entry = posted.entry
-        rate = posted.source_rate.rate_kzt / posted.source_rate.nominal
-        remaining, envelope_currency = remaining_by_category.get(
-            category.id, (Decimal("0"), category.envelope_currency)
-        )
-        lines.append(
-            f"• {escape(entry.description)}: {format_money(entry.original_amount)} "
-            f"{entry.original_currency} → <b>{format_money(entry.amount_kzt)} ₸</b>"
-        )
-        if entry.original_currency != "KZT":
-            lines.append(f"  Курс: 1 {entry.original_currency} = {format_money(rate)} ₸")
-        lines.append(
-            f"  {category.icon} {category.name} · осталось "
-            f"<b>{format_money(remaining)} {envelope_currency}</b>"
-        )
-    lines.append("Если что-то неверно, напишите или скажите: <i>«нет, это было молоко»</i>.")
-    return "\n".join(lines)
-
-
-def correction_targets_receipt(
-    text: str,
-    interpretation: ExpenseInterpretation | None,
-) -> bool:
-    if RECEIPT_CORRECTION_RE.search(text):
-        return True
-    if interpretation is None:
-        return False
-    if interpretation.correction_scope in {"whole_receipt", "receipt_item"}:
-        return True
-    if interpretation.merchant or interpretation.receipt_total or interpretation.receipt_currency:
-        return True
-    return any(
-        item.target_item_number is not None or item.target_item_name
-        for item in interpretation.items
-    )
-
-
-def correction_has_changes(interpretation: ExpenseInterpretation) -> bool:
-    if interpretation.merchant or interpretation.receipt_total or interpretation.receipt_currency:
-        return True
-    return any(
-        item.description or item.amount is not None or item.currency or item.category_key
-        for item in interpretation.items
-    )
-
-
-def resolve_corrected_receipt_item(
-    items: list[ReceiptItem],
-    correction: InterpretedExpenseItem,
-) -> tuple[int, ReceiptItem]:
-    if correction.target_item_number is not None:
-        index = correction.target_item_number - 1
-        if not 0 <= index < len(items):
-            raise ValueError("Неверный номер позиции чека")
-        return index + 1, items[index]
-    if correction.target_item_name:
-        target_name = " ".join(
-            re.sub(r"[^\w]+", " ", correction.target_item_name.casefold()).split()
-        )
-        matches: list[tuple[int, ReceiptItem]] = []
-        for index, item in enumerate(items, 1):
-            names = (item.display_name, item.raw_name)
-            normalized_names = [
-                " ".join(re.sub(r"[^\w]+", " ", name.casefold()).split()) for name in names
-            ]
-            if any(
-                target_name == name or target_name in name or name in target_name
-                for name in normalized_names
-                if name
-            ):
-                matches.append((index, item))
-        if len(matches) == 1:
-            return matches[0]
-        if len(matches) > 1:
-            raise ValueError("Название подходит к нескольким позициям; укажите номер")
-        raise ValueError("Не нашёл такую позицию в последнем чеке; укажите её номер")
-    if len(items) == 1:
-        return 1, items[0]
-    raise ValueError(
-        "В чеке несколько позиций. Укажите номер или название, например: «позиция 2 — молоко»"
-    )
-
-
-def reallocate_receipt_total(items: list[ReceiptItem], new_total: Decimal) -> None:
-    current_total = sum((Decimal(item.line_total) for item in items), Decimal("0"))
-    if new_total <= 0 or current_total <= 0:
-        raise ValueError("Итог чека и сумма позиций должны быть положительными")
-    allocations = [quantize(new_total * Decimal(item.line_total) / current_total) for item in items]
-    residual = quantize(new_total) - sum(allocations, Decimal("0"))
-    if residual:
-        largest_index = max(range(len(items)), key=lambda index: Decimal(items[index].line_total))
-        allocations[largest_index] = quantize(allocations[largest_index] + residual)
-    for item, allocation in zip(items, allocations, strict=True):
-        item.line_total = allocation
-
-
-async def correct_financial_operation(
-    message: Message,
-    deps: TelegramDependencies,
-    household: Household,
-    user_id: int,
-    text: str,
-    interpretation: ExpenseInterpretation | None = None,
-    source_event_key: str | None = None,
-    target_entry_id: str | None = None,
-) -> None:
-    receipt_request = correction_targets_receipt(text, interpretation)
-    async with deps.session_factory() as session:
-        category_models = (
-            await session.scalars(
-                select(Category).where(
-                    Category.household_id == household.id,
-                    Category.active.is_(True),
-                )
-            )
-        ).all()
-        receipt = None
-        last_entry = None
-        if target_entry_id:
-            last_entry = await session.scalar(
-                select(LedgerEntry).where(
-                    LedgerEntry.id == target_entry_id,
-                    LedgerEntry.household_id == household.id,
-                    LedgerEntry.entry_type.in_(("expense", "income")),
-                    LedgerEntry.status == "posted",
-                )
-            )
-        if last_entry is not None and last_entry.receipt_id:
-            receipt = await session.scalar(
-                select(Receipt)
-                .where(
-                    Receipt.id == last_entry.receipt_id,
-                    Receipt.household_id == household.id,
-                    Receipt.status == "posted",
-                )
-                .options(selectinload(Receipt.items))
-            )
-        elif last_entry is None and receipt_request:
-            receipt = await session.scalar(
-                select(Receipt)
-                .where(
-                    Receipt.household_id == household.id,
-                    Receipt.status == "posted",
-                )
-                .options(selectinload(Receipt.items))
-                .order_by(Receipt.posted_at.desc(), Receipt.created_at.desc())
-                .limit(1)
-            )
-        if receipt is not None:
-            last_entry = await session.scalar(
-                select(LedgerEntry)
-                .where(
-                    LedgerEntry.receipt_id == receipt.id,
-                    LedgerEntry.entry_type == "expense",
-                    LedgerEntry.status == "posted",
-                )
-                .order_by(LedgerEntry.created_at.desc())
-                .limit(1)
-            )
-        elif last_entry is None:
-            last_entry = await session.scalar(
-                select(LedgerEntry)
-                .where(
-                    LedgerEntry.household_id == household.id,
-                    LedgerEntry.entry_type.in_(("expense", "income")),
-                    LedgerEntry.status == "posted",
-                )
-                .order_by(LedgerEntry.created_at.desc())
-                .limit(1)
-            )
-            if last_entry is not None and last_entry.receipt_id:
-                receipt = await session.scalar(
-                    select(Receipt)
-                    .where(Receipt.id == last_entry.receipt_id)
-                    .options(selectinload(Receipt.items))
-                )
-        if receipt_request and receipt is None and last_entry is None:
-            await message.reply("Не нашёл последний проведённый чек для исправления.")
-            return
-        if last_entry is None and receipt is None:
-            await message.reply("Не нашёл финансовую операцию для исправления.")
-            return
-
-        receipt_items = sorted(receipt.items, key=lambda item: item.created_at) if receipt else []
-        previous_category = (
-            await session.get(Category, last_entry.category_id)
-            if last_entry and last_entry.category_id
-            else None
-        )
-
-    if receipt_items and receipt is not None:
-        category_key_by_id = {category.id: category.key for category in category_models}
-        item_context = "; ".join(
-            f"{index}. {item.display_name}, {format_money(item.display_line_total)} "
-            f"{receipt.original_currency or 'KZT'}, категория "
-            f"{category_key_by_id.get(item.category_id, 'unknown')}"
-            for index, item in enumerate(receipt_items, 1)
-        )
-        previous_context = (
-            f"Чек магазина {receipt.merchant or 'не указан'}; итог "
-            f"{format_money(receipt.original_total)} {receipt.original_currency or 'KZT'}; "
-            f"позиции: {item_context}"
-        )
-    elif last_entry is not None:
-        previous_context = (
-            f"{last_entry.entry_type}: {last_entry.description}; {last_entry.original_amount} "
-            f"{last_entry.original_currency}; категория "
-            f"{previous_category.key if previous_category else 'unknown'}"
-        )
-    else:
-        previous_context = "none"
-
-    categories = {category.key: category.name for category in category_models}
-    interpretation = interpretation or await deps.expense_interpreter.interpret(
-        text, categories, previous_context
-    )
-    if interpretation.kind != "correction" or not correction_has_changes(interpretation):
-        await message.reply(
-            escape(
-                interpretation.assistant_reply
-                or "Не понял, что именно исправить. Назовите операцию и правильное значение."
-            )
-        )
-        return
-    correction = interpretation.items[0] if interpretation.items else None
-    category_by_key = {category.key: category for category in category_models}
-
-    try:
-        async with deps.session_factory() as session, session.begin():
-            if receipt is not None:
-                locked_receipt = await session.scalar(
-                    select(Receipt)
-                    .where(
-                        Receipt.id == receipt.id,
-                        Receipt.household_id == household.id,
-                        Receipt.status == "posted",
-                    )
-                    .options(selectinload(Receipt.items))
-                    .with_for_update()
-                )
-                if locked_receipt is None:
-                    raise ValueError("Чек уже изменён или удалён")
-                items = sorted(locked_receipt.items, key=lambda item: item.created_at)
-                if not items:
-                    raise ValueError("В чеке нет позиций")
-                before_data = {
-                    "merchant": locked_receipt.merchant,
-                    "total": str(locked_receipt.original_total),
-                    "currency": locked_receipt.original_currency,
-                    "items": [
-                        {
-                            "id": item.id,
-                            "name": item.display_name,
-                            "line_total": str(item.line_total),
-                            "category_id": item.category_id,
-                        }
-                        for item in items
-                    ],
-                }
-                changes: list[str] = []
-                old_merchant = locked_receipt.merchant
-                if interpretation.merchant:
-                    new_merchant = interpretation.merchant.strip()[:200]
-                    if new_merchant and new_merchant != old_merchant:
-                        locked_receipt.merchant = new_merchant
-                        changes.append(
-                            f"магазин: <b>{escape(old_merchant or 'не указан')}</b> → "
-                            f"<b>{escape(new_merchant)}</b>"
-                        )
-
-                target_number: int | None = None
-                target: ReceiptItem | None = None
-                whole_receipt_category = bool(
-                    correction
-                    and correction.category_key
-                    and interpretation.correction_scope != "receipt_item"
-                    and correction.target_item_number is None
-                    and not correction.target_item_name
-                )
-                if whole_receipt_category and correction is not None:
-                    corrected_category = category_by_key.get(correction.category_key or "")
-                    if corrected_category is None:
-                        raise ValueError("Категория не найдена")
-                    for item in items:
-                        item.category_id = corrected_category.id
-                        item.subcategory_id = None
-                    changes.append(
-                        f"весь чек перенесён в {corrected_category.icon} "
-                        f"{escape(corrected_category.name)}"
-                    )
-                if correction is not None and any(
-                    (
-                        correction.description,
-                        correction.amount is not None,
-                        correction.currency,
-                        correction.category_key and not whole_receipt_category,
-                    )
-                ):
-                    target_number, target = resolve_corrected_receipt_item(items, correction)
-                    if correction.description:
-                        target.display_name_ru = correction.description[:500]
-                    if correction.amount is not None:
-                        corrected_amount = quantize(Decimal(str(correction.amount)))
-                        target.printed_line_total = corrected_amount
-                        target.line_total = corrected_amount
-                    if correction.currency and len(items) > 1:
-                        raise ValueError(
-                            "Валюту отдельной позиции нельзя менять внутри общего чека"
-                        )
-                    if correction.category_key:
-                        corrected_category = category_by_key.get(correction.category_key)
-                        if corrected_category is None:
-                            raise ValueError("Категория не найдена")
-                        target.category_id = corrected_category.id
-                        target.subcategory_id = None
-
-                if interpretation.receipt_total is not None:
-                    corrected_total = quantize(Decimal(str(interpretation.receipt_total)))
-                    reallocate_receipt_total(items, corrected_total)
-                    corrected_currency = normalize_currency(
-                        interpretation.receipt_currency or locked_receipt.original_currency or "KZT"
-                    )
-                    changes.append(
-                        f"итог чека: <b>{format_money(corrected_total)} {corrected_currency}</b>"
-                    )
-
-                currency = normalize_currency(
-                    interpretation.receipt_currency
-                    or (correction.currency if correction else None)
-                    or locked_receipt.original_currency
-                    or "KZT"
-                )
-                occurred_at = locked_receipt.purchased_at or locked_receipt.created_at
-                local_date = occurred_at.astimezone(deps.settings.timezone).date()
-                source_rate = await deps.rate_service.get_quote(session, currency, local_date)
-                for item in items:
-                    item_category = await session.get(Category, item.category_id)
-                    if item_category is None:
-                        raise ValueError("Категория позиции не найдена")
-                    item.amount_kzt = source_rate.to_kzt(Decimal(item.line_total))
-                    envelope_rate = await deps.rate_service.get_quote(
-                        session, item_category.envelope_currency, local_date
-                    )
-                    item.envelope_amount = envelope_rate.from_kzt(item.amount_kzt)
-                    item.envelope_currency = item_category.envelope_currency
-
-                locked_receipt.original_currency = currency
-                locked_receipt.original_total = quantize(
-                    sum((Decimal(item.line_total) for item in items), Decimal("0"))
-                )
-                locked_receipt.total_kzt = source_rate.to_kzt(locked_receipt.original_total)
-                locked_receipt.exchange_rate_id = source_rate.rate_id
-                if locked_receipt.extraction:
-                    stored_extraction = dict(locked_receipt.extraction)
-                    stored_extraction.update(
-                        {
-                            "merchant": locked_receipt.merchant,
-                            "currency": currency,
-                            "total": str(locked_receipt.original_total),
-                        }
-                    )
-                    locked_receipt.extraction = stored_extraction
-                await rebuild_receipt_ledger(
-                    session,
-                    household,
-                    locked_receipt,
-                    user_id,
-                    source_event_key=source_event_key,
-                )
-                session.add(
-                    AuditLog(
-                        household_id=household.id,
-                        actor_user_id=user_id,
-                        action="receipt_natural_correction",
-                        entity_type="receipt",
-                        entity_id=locked_receipt.id,
-                        before_data=before_data,
-                        after_data={
-                            "merchant": locked_receipt.merchant,
-                            "total": str(locked_receipt.original_total),
-                            "currency": locked_receipt.original_currency,
-                            "items": [
-                                {
-                                    "id": item.id,
-                                    "name": item.display_name,
-                                    "line_total": str(item.line_total),
-                                    "category_id": item.category_id,
-                                }
-                                for item in items
-                            ],
-                        },
-                    )
-                )
-                if target is not None and target_number is not None:
-                    corrected_category = await session.get(Category, target.category_id)
-                    changes.append(
-                        f"позиция {target_number}: <b>{escape(target.display_name)}</b> — "
-                        f"{format_money(target.display_line_total)} {currency} → "
-                        f"{corrected_category.icon if corrected_category else ''} "
-                        f"{escape(corrected_category.name) if corrected_category else 'категория'}"
-                    )
-                response = "✅ <b>Исправил чек</b>"
-                if changes:
-                    response += "\n" + "\n".join(f"• {change}" for change in changes)
-                response += (
-                    f"\nНовый итог: <b>{format_money(locked_receipt.original_total)} "
-                    f"{currency}</b> · {format_money(locked_receipt.total_kzt)} ₸. "
-                    "Расходы и остатки в базе пересчитаны."
-                )
-            else:
-                if last_entry is None or correction is None:
-                    raise ValueError("Финансовая операция не найдена")
-                locked_entry = await session.scalar(
-                    select(LedgerEntry).where(LedgerEntry.id == last_entry.id).with_for_update()
-                )
-                if locked_entry is None or locked_entry.status != "posted":
-                    await message.reply("Операция уже изменена или удалена.")
-                    return
-                cycle = await session.get_one(BudgetCycle, locked_entry.cycle_id)
-                locked_entry.status = "reversed"
-                corrected_amount = (
-                    Decimal(str(correction.amount))
-                    if correction.amount is not None
-                    else Decimal(locked_entry.original_amount)
-                )
-                corrected_currency = normalize_currency(
-                    correction.currency or locked_entry.original_currency
-                )
-                corrected_description = correction.description or locked_entry.description
-                if locked_entry.entry_type == "income":
-                    if correction.category_key:
-                        raise ValueError("У дохода нет расходной категории")
-                    new_posted = await post_income(
-                        session,
-                        deps.rate_service,
-                        household,
-                        cycle,
-                        corrected_amount,
-                        corrected_currency,
-                        corrected_description,
-                        locked_entry.occurred_at.astimezone(deps.settings.timezone),
-                        user_id,
-                        source_event_key=source_event_key,
-                        source_item_index=0,
-                    )
-                    action = "ledger_income_natural_correction"
-                else:
-                    category = (
-                        category_by_key.get(correction.category_key)
-                        if correction.category_key
-                        else await session.get(Category, locked_entry.category_id)
-                    )
-                    if category is None:
-                        raise ValueError("Категория не найдена")
-                    new_posted = await post_expense(
-                        session,
-                        deps.rate_service,
-                        household,
-                        cycle,
-                        category,
-                        corrected_amount,
-                        corrected_currency,
-                        corrected_description,
-                        locked_entry.occurred_at.astimezone(deps.settings.timezone),
-                        user_id,
-                        source_event_key=source_event_key,
-                        source_item_index=0,
-                    )
-                    action = "ledger_expense_natural_correction"
-                new_posted.entry.reversal_of_id = locked_entry.id
-                session.add(
-                    AuditLog(
-                        household_id=household.id,
-                        actor_user_id=user_id,
-                        action=action,
-                        entity_type="ledger_entry",
-                        entity_id=new_posted.entry.id,
-                        before_data={
-                            "entry_id": locked_entry.id,
-                            "description": locked_entry.description,
-                            "amount": str(locked_entry.original_amount),
-                            "currency": locked_entry.original_currency,
-                            "category_id": locked_entry.category_id,
-                        },
-                        after_data={
-                            "description": new_posted.entry.description,
-                            "amount": str(new_posted.entry.original_amount),
-                            "currency": new_posted.entry.original_currency,
-                            "category_id": new_posted.entry.category_id,
-                        },
-                    )
-                )
-                if locked_entry.entry_type == "income":
-                    response = (
-                        "✅ <b>Исправил доход</b>\n"
-                        f"• {escape(new_posted.entry.description)}: "
-                        f"{format_money(new_posted.entry.original_amount)} "
-                        f"{new_posted.entry.original_currency} → "
-                        f"<b>{format_money(new_posted.entry.amount_kzt)} ₸</b>\n"
-                        "Старая запись отменена, новая сохранена в базе."
-                    )
-                else:
-                    response = await build_expense_response(
-                        session, cycle.id, [(new_posted, category)]
-                    )
-        await message.reply(response, reply_markup=main_menu_keyboard())
-    except RateUnavailableError:
-        await message.reply("Не удалось исправить: нет актуального курса валюты.")
-    except (CurrencyError, InvalidOperation, ValueError) as exc:
-        await message.reply(f"Не удалось исправить операцию: {escape(str(exc))}")
-
-
-# Backwards-compatible name for integrations that imported the old helper.
-correct_last_expense = correct_financial_operation
+        answer = "Обновите историю и проверьте, записана ли операция."
+    except Exception as exc:
+        logger.error("Financial conversation failed (%s)", type(exc).__name__)
+        answer = "Помощник недоступен. Проверьте историю и повторите запрос."
+    await message.reply(answer, reply_markup=main_menu_keyboard())
 
 
 async def authorize_message(
@@ -2321,50 +1205,3 @@ async def pending_receipt_count(session: AsyncSession, cycle_id: str) -> int:
         )
         or 0
     )
-
-
-async def rebuild_receipt_ledger(
-    session: AsyncSession,
-    household: Household,
-    receipt: Receipt,
-    user_id: int,
-    *,
-    source_event_key: str | None = None,
-) -> None:
-    await session.execute(
-        update(LedgerEntry)
-        .where(LedgerEntry.receipt_id == receipt.id, LedgerEntry.status == "posted")
-        .values(status="reversed")
-    )
-    grouped: dict[str, list[ReceiptItem]] = defaultdict(list)
-    for item in receipt.items:
-        if item.category_id:
-            grouped[item.category_id].append(item)
-    categories = (
-        await session.scalars(select(Category).where(Category.id.in_(grouped.keys())))
-    ).all()
-    category_by_id = {category.id: category for category in categories}
-    for source_item_index, (category_id, items) in enumerate(grouped.items()):
-        category = category_by_id[category_id]
-        session.add(
-            LedgerEntry(
-                household_id=household.id,
-                cycle_id=receipt.cycle_id,
-                category_id=category_id,
-                receipt_id=receipt.id,
-                entry_type="expense",
-                description=f"{receipt.merchant or 'Чек'} · исправлено",
-                original_amount=quantize(sum((Decimal(i.line_total) for i in items), Decimal(0))),
-                original_currency=receipt.original_currency or "KZT",
-                amount_kzt=quantize(sum((Decimal(i.amount_kzt or 0) for i in items), Decimal(0))),
-                envelope_amount=quantize(
-                    sum((Decimal(i.envelope_amount or 0) for i in items), Decimal(0))
-                ),
-                envelope_currency=category.envelope_currency,
-                exchange_rate_id=receipt.exchange_rate_id,
-                occurred_at=receipt.purchased_at or receipt.created_at,
-                created_by_user_id=user_id,
-                source_event_key=source_event_key,
-                source_item_index=source_item_index if source_event_key else None,
-            )
-        )

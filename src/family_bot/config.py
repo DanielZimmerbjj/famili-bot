@@ -27,6 +27,20 @@ class Settings(BaseSettings):
     telegram_bot_token: SecretStr = SecretStr("")
     telegram_webhook_secret: SecretStr = SecretStr("")
     telegram_webhook_url: str = ""
+    mini_app_url: str = ""
+    coolify_url: str = ""
+    family_plan_file: Path | None = None
+
+    @property
+    def webapp_url(self) -> str:
+        url = self.mini_app_url
+        from urllib.parse import urlsplit
+
+        for domain in (self.coolify_url.split(",")[0], self.telegram_webhook_url):
+            if not url and domain.startswith("https://"):
+                url = "https://" + urlsplit(domain).netloc + "/app"
+        return url.rstrip("/") + "/" if url.startswith("https://") else ""
+
     telegram_delivery_mode: str = "polling"
     telegram_allowed_chat_id: int | None = None
     telegram_owner_user_id: int | None = None

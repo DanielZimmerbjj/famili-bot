@@ -26,6 +26,7 @@ from family_bot.models import (
     SavingsGoal,
     Subcategory,
 )
+from family_bot.services.plan import apply_limits
 
 SUBCATEGORY_NAMES = {
     "groceries": "Продукты",
@@ -94,6 +95,7 @@ async def get_current_cycle(
     if cycle is not None:
         if cycle.status == "pending":
             cycle.status = "open"
+            apply_limits(household, cycle)
         return cycle
 
     cycle = BudgetCycle(
@@ -105,6 +107,7 @@ async def get_current_cycle(
         car_target_kzt=CAR_MONTHLY_TARGET_KZT,
         border_run_target_kzt=BORDER_RUN_MONTHLY_KZT,
     )
+    apply_limits(household, cycle)
     session.add(cycle)
     await session.flush()
 
@@ -146,9 +149,7 @@ async def seed_all_households(session: AsyncSession, settings: Settings) -> list
     if default_household is not None:
         seeded[default_household.id] = default_household
 
-    existing = (
-        await session.scalars(select(Household).where(Household.active.is_(True)))
-    ).all()
+    existing = (await session.scalars(select(Household).where(Household.active.is_(True)))).all()
     for household in existing:
         if household.id in seeded:
             continue

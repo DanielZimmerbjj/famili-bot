@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from family_bot.models import (
@@ -14,6 +14,7 @@ from family_bot.models import (
     Household,
     IncomeSource,
     LedgerEntry,
+    Receipt,
     SavingsGoal,
 )
 from family_bot.services.money import RateQuote, quantize
@@ -22,6 +23,22 @@ from family_bot.services.rates import RateService
 
 class LedgerError(ValueError):
     pass
+
+
+async def lock_for_update[T: (BudgetCycle, Receipt, SavingsGoal)](
+    session: AsyncSession, model: type[T], **keys: object
+) -> T | None:
+    """Serialize balance checks and writes until the caller ends the transaction."""
+    if session.get_bind().dialect.name == "sqlite":
+        # SQLite ignores SELECT FOR UPDATE. Acquire its writer lock without
+        # changing the row or advancing the automatic updated_at timestamp.
+        await session.execute(
+            update(model)
+            .filter_by(**keys)
+            .values(updated_at=model.updated_at)
+            .execution_options(synchronize_session=False)
+        )
+    return await session.scalar(select(model).filter_by(**keys).with_for_update())
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,17 +237,13 @@ async def post_goal_expense(
 ) -> PostedEntry:
     if amount <= 0:
         raise LedgerError("Goal expense must be positive")
-    goal = await session.scalar(
-        select(SavingsGoal).where(
-            SavingsGoal.household_id == household.id,
-            SavingsGoal.key == goal_key,
-            SavingsGoal.active.is_(True),
-        )
+    source_rate = await rate_service.get_quote(session, currency, occurred_at.date())
+    amount_kzt = source_rate.to_kzt(amount)
+    goal = await lock_for_update(
+        session, SavingsGoal, household_id=household.id, key=goal_key, active=True
     )
     if goal is None:
         raise LedgerError(f"Unknown savings goal: {goal_key}")
-    source_rate = await rate_service.get_quote(session, currency, occurred_at.date())
-    amount_kzt = source_rate.to_kzt(amount)
     available = await goal_balance(session, household.id, goal.id)
     if amount_kzt > available:
         shortage = amount_kzt - available
@@ -364,6 +377,14 @@ async def cycle_close_breakdown(
     """Split the real month-end cash into commitments and transferable money."""
 
     gross = await cycle_cash_remainder_kzt(session, cycle.id)
+    if cycle.spending_limit_kzt is not None:
+        # A custom spending limit does not imply the template's fixed reserves.
+        return CycleCloseBreakdown(
+            gross_remainder_kzt=gross,
+            mandatory_reserved_kzt=Decimal("0"),
+            border_contribution_kzt=Decimal("0"),
+            transferable_kzt=gross,
+        )
     mandatory = min(gross, max(Decimal(cycle.mandatory_kzt), Decimal("0")))
     after_mandatory = max(gross - mandatory, Decimal("0"))
 
