@@ -55,6 +55,10 @@ def create_app() -> FastAPI:
             level=getattr(logging, settings.log_level.upper(), logging.INFO),
             format="%(asctime)s %(levelname)s %(name)s %(message)s",
         )
+        if settings.staged_boot:
+            logger.info("Staged boot: serving static assets and health checks only")
+            yield
+            return
         if not settings.bot_token:
             raise RuntimeError("TELEGRAM_BOT_TOKEN is required")
         if not settings.openai_key:
@@ -205,7 +209,8 @@ def create_app() -> FastAPI:
             await database.dispose()
 
     app = FastAPI(title=settings.app_name, lifespan=lifespan)
-    app.include_router(mini_router)
+    if not settings.staged_boot:
+        app.include_router(mini_router)
     app.mount("/app", StaticFiles(directory=Path(__file__).with_name("web"), html=True), name="app")
 
     @app.middleware("http")
@@ -230,6 +235,9 @@ def create_app() -> FastAPI:
 
     @app.get("/health/ready")
     async def ready(request: Request) -> dict[str, str]:
+        revision = {"revision": settings.revision} if settings.revision else {}
+        if settings.staged_boot:
+            return {"status": "staged", **revision}
         runtime: Runtime = request.app.state.runtime
         if runtime.polling_task is not None and runtime.polling_task.done():
             raise HTTPException(status_code=503, detail="Telegram polling stopped")
@@ -239,7 +247,10 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=503, detail="Report scheduler stopped")
         async with runtime.database.session_factory() as session:
             await session.execute(text("SELECT 1"))
-        return {"status": "ready"}
+        return {"status": "ready", **revision}
+
+    if settings.staged_boot:
+        return app
 
     @app.post("/telegram/webhook")
     async def telegram_webhook(request: Request) -> dict[str, bool]:

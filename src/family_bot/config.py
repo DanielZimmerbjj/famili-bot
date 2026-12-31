@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from functools import lru_cache
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -21,6 +22,14 @@ class Settings(BaseSettings):
     base_currency: str = "KZT"
     default_spending_currency: str = "THB"
     log_level: str = "INFO"
+    staged_boot: bool = False
+    source_commit: str = ""
+
+    @property
+    def revision(self) -> str | None:
+        if re.fullmatch(r"[0-9a-fA-F]{40}", self.source_commit):
+            return self.source_commit.lower()
+        return None
 
     database_url: str = "postgresql+asyncpg://family_bot:family_bot@localhost/family_bot"
 
