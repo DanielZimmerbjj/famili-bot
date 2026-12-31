@@ -19,6 +19,7 @@ from sqlalchemy.exc import IntegrityError
 
 from family_bot.config import Settings, get_settings
 from family_bot.database import Database
+from family_bot.mini import MAX_AUDIO, MAX_PHOTO
 from family_bot.mini import router as mini_router
 from family_bot.models import Household, Member, ProcessedUpdate
 from family_bot.services import relay
@@ -220,7 +221,10 @@ def create_app() -> FastAPI:
     async def private_responses(request: Request, call_next):
         if request.url.path.startswith("/api/mini/"):
             length = request.headers.get("content-length", "")
-            maximum = 8 * 1024 * 1024 + 32768 if request.url.path.endswith("/voice") else 65536
+            maximum = {
+                "/api/mini/voice": MAX_AUDIO + 32768,
+                "/api/mini/receipt": MAX_PHOTO + 32768,
+            }.get(request.url.path, 65536)
             if request.method == "POST" and (not length.isdigit() or int(length) > maximum):
                 from fastapi.responses import JSONResponse
 

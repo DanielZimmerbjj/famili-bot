@@ -24,6 +24,7 @@ from family_bot.models import (
     BudgetCycle,
     Category,
     CategoryAlias,
+    ConversationTurn,
     ExchangeRate,
     Household,
     LedgerEntry,
@@ -34,8 +35,8 @@ from family_bot.models import (
     utcnow,
 )
 from family_bot.services.cycles import get_current_cycle
-from family_bot.services.ledger import post_expense
-from family_bot.services.money import normalize_currency, quantize
+from family_bot.services.ledger import LedgerError, post_expense
+from family_bot.services.money import CurrencyError, normalize_currency, quantize
 from family_bot.services.plan import budget_line
 from family_bot.services.rates import RateService, RateUnavailableError
 from family_bot.services.receipt_ai import (
@@ -45,6 +46,7 @@ from family_bot.services.receipt_ai import (
     ReceiptExtractor,
 )
 from family_bot.services.receipt_images import ReceiptImageError, normalize_receipt_image
+from family_bot.services.withdrawals import check_duplicate, describe_slip, record_slip, slip_fields
 
 logger = logging.getLogger(__name__)
 
@@ -116,9 +118,13 @@ class ReceiptService:
         mime_type: str,
         media_group_id: str | None,
         progress_message_id: int | None = None,
+        caption: str | None = None,
     ) -> ReceiptEnqueueResult:
         existing_image = await session.scalar(
-            select(ReceiptImage).where(
+            select(ReceiptImage)
+            .join(Receipt)
+            .where(
+                Receipt.household_id == household.id,
                 ReceiptImage.telegram_file_unique_id == file_unique_id,
             )
         )
@@ -126,8 +132,10 @@ class ReceiptService:
             existing_receipt = await session.get(Receipt, existing_image.receipt_id)
             if existing_receipt is None:
                 raise RuntimeError("Receipt image points to a missing receipt")
-            if existing_receipt.status == "posted":
+            if existing_receipt.status in {"posted", "atm_recorded"}:
                 return ReceiptEnqueueResult(existing_receipt, "already_posted")
+            if existing_receipt.status == "atm_pending":
+                return ReceiptEnqueueResult(existing_receipt, "atm_pending")
             if existing_receipt.status in {"failed", "needs_review", "rate_pending", "reversed"}:
                 existing_receipt.cycle_id = cycle_id
                 existing_receipt.telegram_chat_id = chat_id
@@ -145,7 +153,7 @@ class ReceiptService:
                 existing_receipt.total_kzt = None
                 existing_receipt.exchange_rate_id = None
                 existing_receipt.model_name = None
-                existing_receipt.extraction = None
+                existing_receipt.extraction = {"caption": caption[:500]} if caption else None
                 existing_receipt.overall_confidence = None
                 existing_receipt.posted_at = None
                 existing_receipt.confirmation_status = "pending"
@@ -175,6 +183,7 @@ class ReceiptService:
                 telegram_message_id=message_id,
                 progress_message_id=progress_message_id,
                 telegram_media_group_id=media_group_id,
+                extraction={"caption": caption[:500]} if caption else None,
                 created_by_user_id=user_id,
                 status="received",
                 next_attempt_at=utcnow() + timedelta(seconds=delay),
@@ -278,7 +287,7 @@ class ReceiptWorker:
             receipt = await session.scalar(
                 select(Receipt)
                 .where(
-                    Receipt.status == "posted",
+                    Receipt.status.in_(("posted", "atm_recorded", "atm_pending")),
                     Receipt.confirmation_status.in_(("pending", "retrying")),
                     Receipt.confirmation_next_attempt_at <= utcnow(),
                 )
@@ -328,20 +337,62 @@ class ReceiptWorker:
                 )
                 aliases = await self._aliases(session, receipt.household_id, category_models)
                 await self._update_progress(receipt, 55, "распознаю чек")
+                caption = (receipt.mini_upload or receipt.extraction or {}).get("caption", "")
                 extraction, model_name = await self.extractor.extract(
-                    image_payloads, categories, aliases
+                    image_payloads, categories, aliases, **({"caption": caption} if caption else {})
                 )
                 await self._update_progress(receipt, 80, "проверяю суммы и категории")
-                await self._validate_and_post(
-                    session,
-                    receipt,
-                    extraction,
-                    model_name,
-                    category_models,
-                    subcategory_models,
-                )
+                # A rolling restart may have reclaimed this job during OCR.
+                if not await session.scalar(
+                    select(Receipt.id)
+                    .filter_by(id=receipt_id, status="analyzing")
+                    .with_for_update()
+                ):
+                    return
+                if (receipt.mini_upload or {}).get("translate_only"):
+                    answer = translation_text(extraction)
+                    receipt.status = "translated"
+                    self._record_result(session, receipt, answer)
+                elif extraction.document_type == "withdrawal":
+                    if extraction.overall_confidence < self.settings.receipt_review_confidence:
+                        raise ReceiptValidationError(
+                            "Суммы плохо видны. Пришлите более чёткое фото."
+                        )
+                    family = await session.scalar(
+                        select(Household)
+                        .filter_by(id=receipt.household_id, active=True)
+                        .with_for_update()
+                    )
+                    if not family:
+                        raise ReceiptValidationError("Бюджет недоступен.")
+                    cycle = await session.get(BudgetCycle, receipt.cycle_id)
+                    receipt.purchased_at = normalize_purchased_at(
+                        extraction.purchased_at, receipt.created_at, self.settings.timezone
+                    ).astimezone(UTC)
+                    receipt.model_name = model_name
+                    receipt.schema_version = self.extractor.schema_version
+                    answer = await record_slip(
+                        session, self.rate_service, family, cycle, receipt, slip_fields(extraction)
+                    )
+                    self._record_result(session, receipt, answer, "Чек банкомата")
+                else:
+                    await self._validate_and_post(
+                        session,
+                        receipt,
+                        extraction,
+                        model_name,
+                        category_models,
+                        subcategory_models,
+                    )
+                    if receipt.mini_upload:
+                        await session.flush()
+                        await session.refresh(receipt, ["items"])
+                        names = {c.id: c.name for c in category_models.values()}
+                        answer = receipt_details(receipt, names)
+                        answer += "\n" + await budget_line(session, receipt.cycle_id)
+                        self._record_result(session, receipt, answer)
                 await session.commit()
-                await self._update_progress(receipt, 95, "расход записан, готовлю итог")
+                await self._update_progress(receipt, 95, "готовлю ответ")
         except ClosedCycleReceiptError as exc:
             await self._mark_review(
                 receipt_id,
@@ -352,6 +403,8 @@ class ReceiptWorker:
             await self._mark_review(receipt_id, str(exc))
         except RateUnavailableError as exc:
             await self._mark_review(receipt_id, f"Нет курса: {exc}", status="rate_pending")
+        except (LedgerError, CurrencyError) as exc:
+            await self._mark_review(receipt_id, str(exc))
         except ReceiptExtractionError as exc:
             logger.error(
                 "Receipt %s extraction failed (retryable=%s): %s",
@@ -371,6 +424,14 @@ class ReceiptWorker:
         storage_dir = Path(self.settings.receipt_storage_path) / receipt.id
         storage_dir.mkdir(parents=True, exist_ok=True)
         for image in sorted(receipt.images, key=lambda item: item.page_order):
+            if receipt.mini_upload:
+                if not image.storage_path:
+                    raise ReceiptValidationError("Загрузите фотографию заново.")
+                path = Path(image.storage_path)
+                if path.parent.resolve() != storage_dir.resolve() or not path.is_file():
+                    raise ReceiptValidationError("Не удалось открыть фото. Загрузите его заново.")
+                payloads.append((await asyncio.to_thread(path.read_bytes), image.mime_type))
+                continue
             stream = BytesIO()
             await self.bot.download(image.telegram_file_id, destination=stream)
             data = stream.getvalue()
@@ -380,14 +441,21 @@ class ReceiptWorker:
                 raise ReceiptValidationError(str(exc)) from exc
             digest = hashlib.sha256(data).hexdigest()
             duplicate = await session.scalar(
-                select(ReceiptImage).where(
+                select(ReceiptImage)
+                .join(Receipt)
+                .where(
+                    Receipt.household_id == receipt.household_id,
+                    Receipt.status.in_(("posted", "atm_recorded")),
                     ReceiptImage.sha256 == digest,
                     ReceiptImage.receipt_id != receipt.id,
                 )
             )
             if duplicate is not None:
                 duplicate_receipt = await session.get(Receipt, duplicate.receipt_id)
-                if duplicate_receipt is not None and duplicate_receipt.status == "posted":
+                if duplicate_receipt is not None and duplicate_receipt.status in {
+                    "posted",
+                    "atm_recorded",
+                }:
                     raise ReceiptValidationError(
                         "Этот чек уже был учтён ранее; повторно расход не списан"
                     )
@@ -449,12 +517,17 @@ class ReceiptWorker:
         categories: dict[str, Category],
         subcategories: dict[str, Subcategory],
     ) -> None:
-        if extraction.document_type != "receipt":
+        if extraction.document_type != "receipt" or extraction.withdrawal is not None:
             raise ReceiptValidationError("На изображении не найден чек")
         if extraction.total <= 0:
             raise ReceiptValidationError("Не удалось прочитать положительный итог чека")
         if not extraction.items:
             raise ReceiptValidationError("Не удалось прочитать позиции чека")
+        # Same file arriving through Telegram and the Mini App must only post once.
+        await session.scalar(
+            select(Household.id).filter_by(id=receipt.household_id).with_for_update()
+        )
+        await check_duplicate(session, receipt)
         currency = normalize_currency(extraction.currency)
         items, uncertain_names = prepare_receipt_items(
             extraction.items,
@@ -551,7 +624,7 @@ class ReceiptWorker:
                 category=categories[category_key],
                 amount=amount,
                 currency=currency,
-                description=f"{extraction.merchant or 'Чек'} · {category_key}",
+                description=f"{extraction.merchant or 'Чек'} · {categories[category_key].name}",
                 occurred_at=purchased_at,
                 user_id=receipt.created_by_user_id,
                 receipt_id=receipt.id,
@@ -581,12 +654,47 @@ class ReceiptWorker:
         receipt.confirmation_sent_at = None
         receipt.error_message = None
 
+    @staticmethod
+    def _record_result(
+        session: AsyncSession, receipt: Receipt, text: str, question: str = "Фото чека"
+    ) -> None:
+        upload = receipt.mini_upload or {}
+        if receipt.mini_upload:
+            receipt.confirmation_status = "sent"
+            receipt.confirmation_sent_at = utcnow()
+        session.add(
+            ConversationTurn(
+                event_key=f"receipt:{receipt.id}",
+                household_id=receipt.household_id,
+                actor_id=receipt.created_by_user_id,
+                question=upload.get("caption")
+                or ("Перевести чек" if upload.get("translate_only") else question),
+                answer=text,
+            )
+        )
+
     async def _send_confirmation(self, receipt_id: str) -> None:
         async with self.session_factory() as session:
             receipt = await session.scalar(
                 select(Receipt).where(Receipt.id == receipt_id).options(selectinload(Receipt.items))
             )
-            if receipt is None or receipt.status != "posted":
+            if receipt is None:
+                return
+            if receipt.status in {"atm_pending", "atm_recorded"}:
+                turn = await session.get(ConversationTurn, f"receipt:{receipt.id}")
+                if not turn:
+                    return
+                await self.bot.send_message(
+                    receipt.telegram_chat_id,
+                    turn.answer,
+                    reply_to_message_id=receipt.telegram_message_id,
+                )
+                await self._update_progress(receipt, 100, "чек банкомата прочитан", done=True)
+                receipt.confirmation_status = "sent"
+                receipt.confirmation_sent_at = utcnow()
+                await session.commit()
+                return
+            if receipt.status != "posted":
                 return
             category_ids = {item.category_id for item in receipt.items if item.category_id}
             categories = (
@@ -712,8 +820,21 @@ class ReceiptWorker:
         allow_current_cycle: bool = False,
     ) -> None:
         async with self.session_factory() as session, session.begin():
-            receipt = await session.get(Receipt, receipt_id)
-            if receipt is None:
+            receipt = await session.get(Receipt, receipt_id, with_for_update=True)
+            if receipt is None or receipt.status in {
+                "posted",
+                "translated",
+                "mini_failed",
+                "atm_pending",
+                "atm_recorded",
+            }:
+                return
+            if receipt.mini_upload:
+                receipt.status = "mini_failed"
+                receipt.error_message = message[:500]
+                self._record_result(
+                    session, receipt, f"Расход не записан. {escape(receipt.error_message)}"
+                )
                 return
             receipt.status = status
             receipt.error_message = message[:2000]
@@ -760,10 +881,21 @@ class ReceiptWorker:
         chat_id = 0
         message_id = 0
         async with self.session_factory() as session, session.begin():
-            receipt = await session.get(Receipt, receipt_id)
-            if receipt is None:
+            receipt = await session.get(Receipt, receipt_id, with_for_update=True)
+            if receipt is None or receipt.status in {
+                "posted",
+                "translated",
+                "mini_failed",
+                "atm_pending",
+                "atm_recorded",
+            }:
                 return
             receipt.retry_count += 1
+            if receipt.mini_upload:
+                receipt.status = "mini_failed"
+                receipt.error_message = "Не удалось распознать чек. Попробуйте ещё раз."
+                self._record_result(session, receipt, f"Расход не записан. {receipt.error_message}")
+                return
             receipt.error_message = message[:2000]
             chat_id = receipt.telegram_chat_id
             message_id = receipt.telegram_message_id
@@ -808,6 +940,45 @@ class ReceiptWorker:
                 )
             except Exception:
                 logger.exception("Could not notify Telegram about receipt %s failure", receipt_id)
+
+
+def translation_text(extraction: ReceiptExtraction) -> str:
+    if extraction.document_type == "withdrawal":
+        return describe_slip(slip_fields(extraction)) + " Только перевод, без списания."
+    if extraction.document_type != "receipt" or not extraction.items:
+        raise ReceiptValidationError("На изображении не найден чек.")
+    currency = escape(extraction.currency)
+    lines = [escape(extraction.merchant or "Чек")]
+    for i, item in enumerate(extraction.items, 1):
+        lines.append(f"{i}. {escape(item.name_ru)} — {format_money(item.line_total)} {currency}")
+    if extraction.discount:
+        lines.append(f"Скидка −{format_money(extraction.discount)} {currency}")
+    if extraction.tax:
+        lines.append(f"Налог {format_money(extraction.tax)} {currency}")
+    lines.append(
+        f"Итого {format_money(extraction.total)} {currency}. Только перевод, без списания."
+    )
+    return "\n".join(lines)
+
+
+def receipt_details(receipt: Receipt, names: dict[str, str]) -> str:
+    currency = receipt.original_currency
+    lines = [escape(receipt.merchant or "Чек")]
+    items = sorted(receipt.items, key=lambda item: item.created_at)
+    for i, item in enumerate(items, 1):
+        category = names.get(item.category_id, "")
+        lines.append(
+            f"{i}. {escape(item.display_name)} — {format_money(item.display_line_total)} "
+            f"{currency}" + (f" · {escape(category)}" if category else "")
+        )
+    lines.extend(
+        receipt_adjustment_lines(items, receipt.original_total, currency, receipt.extraction)
+    )
+    lines.append(
+        f"Итого {format_money(receipt.original_total)} {currency}. "
+        f"Учтено {format_money(receipt.total_kzt)} ₸."
+    )
+    return "\n".join(lines)
 
 
 def receipt_progress_text(

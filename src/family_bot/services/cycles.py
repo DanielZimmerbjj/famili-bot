@@ -221,7 +221,7 @@ async def seed_household(
                 key=template.key,
                 name=template.name,
                 icon=template.icon,
-                envelope_currency="THB",
+                envelope_currency="KZT" if template.key == "bank_costs" else "THB",
                 default_limit=template.limit_thb,
                 sort_order=order,
             )

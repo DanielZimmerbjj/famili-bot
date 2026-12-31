@@ -184,6 +184,8 @@ class Receipt(Base, TimestampMixin):
     telegram_message_id: Mapped[int] = mapped_column(BigInteger)
     progress_message_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     telegram_media_group_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # Only populated by authenticated Mini App uploads, never by Telegram updates.
+    mini_upload: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_by_user_id: Mapped[int] = mapped_column(BigInteger)
     status: Mapped[str] = mapped_column(String(32), default="received")
     merchant: Mapped[str | None] = mapped_column(String(200), nullable=True)
@@ -333,6 +335,32 @@ class LedgerEntry(Base, TimestampMixin):
     reversal_of_id: Mapped[str | None] = mapped_column(
         ForeignKey("ledger_entries.id", ondelete="SET NULL"), nullable=True
     )
+
+
+class BankTransfer(Base, TimestampMixin):
+    """A movement between one's own accounts. Only its costs enter the budget."""
+
+    __tablename__ = "bank_transfers"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    household_id: Mapped[str] = mapped_column(ForeignKey("households.id", ondelete="CASCADE"))
+    cycle_id: Mapped[str] = mapped_column(ForeignKey("budget_cycles.id", ondelete="CASCADE"))
+    source: Mapped[str] = mapped_column(String(100))
+    destination: Mapped[str] = mapped_column(String(100))
+    debited: Mapped[Decimal] = mapped_column(Money)
+    source_currency: Mapped[str] = mapped_column(String(3))
+    received: Mapped[Decimal] = mapped_column(Money)
+    destination_currency: Mapped[str] = mapped_column(String(3))
+    fee: Mapped[Decimal] = mapped_column(Money)
+    fee_currency: Mapped[str] = mapped_column(String(3))
+    fee_included: Mapped[bool] = mapped_column(Boolean)
+    reference_rate: Mapped[Decimal] = mapped_column(Money)
+    loss_kzt: Mapped[Decimal] = mapped_column(Money)
+    fee_kzt: Mapped[Decimal] = mapped_column(Money)
+    entry_id: Mapped[str | None] = mapped_column(
+        ForeignKey("ledger_entries.id", ondelete="SET NULL"), unique=True
+    )
+    created_by_user_id: Mapped[int] = mapped_column(BigInteger)
 
 
 class CategoryAlias(Base, TimestampMixin):

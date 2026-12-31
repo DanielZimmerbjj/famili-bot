@@ -53,6 +53,7 @@ BUDGET_TEMPLATES: tuple[BudgetTemplate, ...] = (
     BudgetTemplate("child_haircut", "Стрижка ребенка", "✂️", Decimal("200")),
     BudgetTemplate("supplements", "Спортивные БАДы", "🏋️", Decimal("2000")),
     BudgetTemplate("buffer", "Мелкий непредвиденный запас", "🧯", Decimal("1800")),
+    BudgetTemplate("bank_costs", "Комиссии и обмен валют", "🏦", Decimal("0")),
 )
 
 EXPECTED_INCOMES: tuple[tuple[str, Decimal, str], ...] = (

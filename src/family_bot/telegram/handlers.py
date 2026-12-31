@@ -330,6 +330,7 @@ def build_router(deps: TelegramDependencies) -> Router:
                     mime_type=mime_type,
                     media_group_id=message.media_group_id,
                     progress_message_id=progress.message_id,
+                    caption=message.caption,
                 )
             if result.outcome == "created":
                 response = receipt_progress_text(25, "чек сохранён, ждёт распознавания")
@@ -342,6 +343,8 @@ def build_router(deps: TelegramDependencies) -> Router:
                 response += f" · <code>{result.receipt.id[:8]}</code>"
             elif result.outcome == "already_posted":
                 response = "ℹ️ Этот чек уже учтён. Повторно расход не списываю."
+            elif result.outcome == "atm_pending":
+                response = "Чек уже прочитан. Ответьте на вопрос о снятии в предыдущем сообщении."
             else:
                 response = "⏳ Этот чек уже находится в обработке."
             await progress.edit_text(response)
@@ -1200,7 +1203,16 @@ async def pending_receipt_count(session: AsyncSession, cycle_id: str) -> int:
         await session.scalar(
             select(func.count(Receipt.id)).where(
                 Receipt.cycle_id == cycle_id,
-                Receipt.status.not_in(("posted", "reversed")),
+                Receipt.status.not_in(
+                    (
+                        "posted",
+                        "reversed",
+                        "translated",
+                        "mini_failed",
+                        "atm_pending",
+                        "atm_recorded",
+                    )
+                ),
             )
         )
         or 0

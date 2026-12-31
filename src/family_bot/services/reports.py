@@ -37,7 +37,11 @@ def status_icon(spent: Decimal, limit: Decimal) -> str:
 
 
 def _period(household: Household, cycle: BudgetCycle, local_date: date, period: str):
-    filters = [LedgerEntry.household_id == household.id, LedgerEntry.status == "posted"]
+    filters = [
+        LedgerEntry.household_id == household.id,
+        LedgerEntry.status == "posted",
+        LedgerEntry.original_amount != 0,
+    ]
     if period in {"today", "yesterday"}:
         day = local_date if period == "today" else local_date - timedelta(days=1)
         start = datetime.combine(day, time.min, tzinfo=ZoneInfo(household.timezone))
@@ -101,7 +105,7 @@ async def _categories(session: AsyncSession, filters: list) -> list[_CategoryTot
                 Category.household_id == LedgerEntry.household_id,
             ),
         )
-        .where(*filters, LedgerEntry.entry_type == "expense")
+        .where(*filters, LedgerEntry.entry_type == "expense", LedgerEntry.original_amount != 0)
         .group_by(Category.id, Category.name, Category.icon, Category.envelope_currency)
         .order_by(net.desc(), Category.name)
     )
@@ -302,18 +306,24 @@ def _render_chart(categories: list[_CategoryTotal]) -> bytes:
         fig = Figure(figsize=(10, max(3, 1.5 + len(categories) * 0.55)))
         FigureCanvasAgg(fig)
         axis = fig.subplots()
+        fig.set_facecolor("#050507")
+        axis.set_facecolor("#050507")
+        axis.tick_params(colors="#fcfbff")
         refunds = " с учётом возвратов" if any(row.has_refund for row in categories) else ""
-        axis.set_title(f"Расходы за месяц{refunds}, ₸", loc="left", pad=16)
+        axis.set_title(f"Расходы за месяц{refunds}, ₸", loc="left", pad=16, color="#fcfbff")
         if categories:
             positions = range(len(categories))
             bars = axis.barh(
                 positions,
                 [float(row.amount_kzt) for row in categories],
-                color=["#3766ac" if row.amount_kzt >= 0 else "#218263" for row in categories],
+                color=["#955cf7" if row.amount_kzt >= 0 else "#e2c8ff" for row in categories],
                 height=0.65,
             )
             axis.bar_label(
-                bars, labels=[format_money(row.amount_kzt) for row in categories], padding=5
+                bars,
+                labels=[format_money(row.amount_kzt) for row in categories],
+                padding=5,
+                color="#fcfbff",
             )
             axis.set_yticks(positions, labels=[row.name for row in categories])
             axis.invert_yaxis()
@@ -324,7 +334,9 @@ def _render_chart(categories: list[_CategoryTotal]) -> bytes:
             axis.spines[:].set_visible(False)
         else:
             axis.set_axis_off()
-            axis.text(0.5, 0.5, "За месяц расходов пока нет", ha="center", va="center")
+            axis.text(
+                0.5, 0.5, "За месяц расходов пока нет", ha="center", va="center", color="#fcfbff"
+            )
         fig.tight_layout()
         stream = BytesIO()
         fig.savefig(stream, format="png", dpi=150, bbox_inches="tight")

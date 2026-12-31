@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from collections import defaultdict
 from dataclasses import dataclass
@@ -8,12 +9,14 @@ from decimal import Decimal
 from hashlib import sha256
 from html import escape, unescape
 
+from pydantic import ValidationError
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from family_bot.models import (
     AuditLog,
+    BankTransfer,
     BudgetCycle,
     Category,
     ConversationTurn,
@@ -45,6 +48,10 @@ from family_bot.services.plan import budget_line, purchase_payments, set_budget,
 from family_bot.services.rates import RateService
 from family_bot.services.receipts import format_money
 from family_bot.services.reports import build_report, build_spending_answer
+from family_bot.services.transfers import TransferInput, save_transfer
+from family_bot.services.withdrawals import pending_slip, record_slip
+
+TRANSFER_EDIT = "Чтобы изменить перевод, откройте его в истории операций."
 
 
 def plain(text: str) -> str:
@@ -130,6 +137,12 @@ async def process_message(
         if household.spending_plan:
             context.append(f"Planning assumptions only, KZT: {household.spending_plan}")
         context.append(ctx.prompt or "No transactions")
+        pending = await pending_slip(session, household.id, user_id)
+        if pending and pending.extraction:
+            context.append(
+                "PENDING_ATM: " + json.dumps(pending.extraction["fields"], ensure_ascii=False)
+            )
+            ctx = FinancialConversationContext(ctx.prompt, ctx.entry_ids_by_ref, pending.id)
     interpretation = await deps.expense_interpreter.interpret(
         text, names, previous_context="\n".join(context), goals=goal_info
     )
@@ -198,7 +211,51 @@ async def execute(
         return await build_spending_answer(
             session, household, cycle, local_now.date(), period, focus, key
         )
+    if kind == "goal_target":
+        if not interpretation.items or any(
+            not (item.goal_key or item.goal_name or "").strip() for item in interpretation.items
+        ):
+            return "На что хотите накопить и какую сумму?"
+        if any(item.target_amount is None for item in interpretation.items):
+            return "Сколько нужно накопить? Укажите сумму и валюту."
     cycle = await open_cycle(session, household, deps.settings, local_now)
+    if kind == "transfer":
+        ref = (interpretation.target_entry_ref or "").strip().upper()
+        if ref and ref != "ATM":
+            return TRANSFER_EDIT
+        if len(interpretation.items) != 1:
+            return "Уточните один перевод. Откуда и куда, сколько списали и сколько получили?"
+        item = interpretation.items[0]
+        if ref == "ATM":
+            pending = await pending_slip(session, household.id, user_id)
+            if pending is None or pending.id != ctx.pending_receipt:
+                return "Чек уже обработан или устарел. Проверьте историю снятий."
+            return await record_slip(
+                session,
+                deps.rate_service,
+                household,
+                cycle,
+                pending,
+                pending.extraction["fields"],
+                item,
+            )
+        if item.fee and not item.fee_currency and item.source_currency != item.destination_currency:
+            return "В какой валюте взяли комиссию? Пока ничего не записал."
+        fields = item.model_dump(include=set(TransferInput.model_fields), exclude_none=True)
+        fields.setdefault("source", "Карта")
+        fields.setdefault("destination", "Наличные")
+        try:
+            data = TransferInput.model_validate(fields)
+        except ValidationError:
+            return (
+                "Уточните, откуда и куда переводили, сколько списали с комиссией и сколько "
+                "получили. Укажите валюты и комиссию."
+            )
+        summary = await save_transfer(session, deps.rate_service, household, cycle, user_id, data)
+        label = "Снятие записано" if data.destination == "Наличные" else "Перевод записан"
+        return (
+            f"✅ <b>{label}</b>\n" + escape(summary) + "\n" + await budget_line(session, cycle.id)
+        )
     if kind in {"refund", "correction"}:
         ref = (interpretation.target_entry_ref or "").strip().upper()
         if (
@@ -216,6 +273,10 @@ async def execute(
                 or "Уточните покупку и сумму или выберите операцию в истории. Ничего не изменил."
             )
         entry = await session.get(LedgerEntry, target)
+        if await session.scalar(
+            select(BankTransfer.id).filter_by(household_id=household.id, entry_id=target)
+        ):
+            return TRANSFER_EDIT
         if (
             not entry
             or entry.household_id != household.id
@@ -360,16 +421,13 @@ async def execute(
         "goal_target",
         "goal_update",
     }:
-        heading = (
-            "✅ <b>Добавлено в накопления</b>"
-            if interpretation.kind == "goal_contribution"
-            else (
-                "✅ <b>Списано из накоплений</b>"
-                if interpretation.kind == "goal_expense"
-                else "✅ <b>Цель обновлена</b>"
-            )
-        )
-        lines = [heading]
+        heading = {
+            "goal_contribution": "Добавлено в накопления",
+            "goal_expense": "Списано из накоплений",
+            "goal_target": "Цель сохранена" if len(interpretation.items) == 1 else "Цели сохранены",
+            "goal_update": "Цель обновлена" if len(interpretation.items) == 1 else "Цели обновлены",
+        }[kind]
+        lines = [f"✅ <b>{heading}</b>"]
         for item_index, item in enumerate(interpretation.items):
             if interpretation.kind == "goal_update":
                 goal = await load_existing_savings_goal(
@@ -398,6 +456,9 @@ async def execute(
                         )
                     goal.name = new_name[:160]
                     changed = True
+                if item.goal_due_date is not None:
+                    goal.next_due_date = item.goal_due_date
+                    changed = True
                 if item.target_amount is not None:
                     await update_goal_target(
                         session,
@@ -408,7 +469,7 @@ async def execute(
                     )
                     changed = True
                 if not changed:
-                    raise ValueError("не понял новое название или новую стоимость цели")
+                    raise ValueError("уточните новое название, сумму или срок цели")
                 balance = await goal_balance(session, household.id, goal.id)
                 target = Decimal(goal.target_amount)
                 paid = (await purchase_payments(session, household)).get(goal.id, 0)
@@ -422,7 +483,7 @@ async def execute(
                     f"• {goal.icon} {title}: цель "
                     f"{format_money(target)} ₸ · накоплено "
                     f"{format_money(balance)} ₸ · осталось "
-                    f"{format_money(remaining)} ₸"
+                    f"{format_money(remaining)} ₸{goal_deadline(goal)}"
                 )
                 continue
             goal = await resolve_savings_goal(
@@ -433,9 +494,9 @@ async def execute(
                 goal_by_key,
                 local_now.date(),
             )
-            if interpretation.kind == "goal_target":
-                if item.target_amount is None:
-                    raise ValueError("не хватает общей стоимости цели")
+            if kind in {"goal_target", "goal_contribution"} and item.goal_due_date is not None:
+                goal.next_due_date = item.goal_due_date
+            if kind == "goal_target":
                 balance = await goal_balance(session, household.id, goal.id)
                 remaining = max(
                     Decimal(goal.target_amount)
@@ -447,7 +508,7 @@ async def execute(
                     f"• {goal.icon} {escape(goal.name)}: "
                     f"{format_money(balance)} / "
                     f"<b>{format_money(goal.target_amount)} ₸</b> · "
-                    f"осталось {format_money(remaining)} ₸"
+                    f"осталось {format_money(remaining)} ₸{goal_deadline(goal)}"
                 )
                 continue
             if item.amount is None or item.currency is None:
@@ -499,7 +560,8 @@ async def execute(
                 f"• {goal.icon} {escape(goal.name)}: "
                 f"{format_money(posted.entry.original_amount)} "
                 f"{posted.entry.original_currency} → "
-                f"<b>{format_money(posted.entry.amount_kzt)} ₸</b> · {progress}"
+                f"<b>{format_money(posted.entry.amount_kzt)} ₸</b> · "
+                f"{progress}{goal_deadline(goal)}"
             )
         response = "\n".join(lines)
     else:
@@ -513,11 +575,16 @@ class FinancialConversationContext:
 
     prompt: str | None
     entry_ids_by_ref: dict[str, str]
+    pending_receipt: str | None = None
 
 
 def custom_goal_key(name: str) -> str:
     normalized = " ".join(name.casefold().split())
     return f"custom_{sha256(normalized.encode()).hexdigest()[:16]}"
+
+
+def goal_deadline(goal: SavingsGoal) -> str:
+    return f" · срок {goal.next_due_date:%d.%m.%Y}" if goal.next_due_date else ""
 
 
 async def resolve_savings_goal(
@@ -637,13 +704,18 @@ async def recent_financial_context(
     household_id: str,
 ) -> FinancialConversationContext:
     entries = (
-        await session.scalars(
-            select(LedgerEntry)
+        await session.execute(
+            select(LedgerEntry, BankTransfer)
+            .outerjoin(
+                BankTransfer,
+                (BankTransfer.entry_id == LedgerEntry.id)
+                & (BankTransfer.household_id == household_id),
+            )
             .where(
                 LedgerEntry.household_id == household_id,
                 LedgerEntry.entry_type.in_(("expense", "income")),
                 LedgerEntry.status == "posted",
-                LedgerEntry.original_amount > 0,
+                (LedgerEntry.original_amount > 0) | BankTransfer.id.is_not(None),
             )
             .order_by(LedgerEntry.created_at.desc(), LedgerEntry.id.desc())
             .limit(40)
@@ -656,7 +728,7 @@ async def recent_financial_context(
         await session.scalars(select(Category).where(Category.household_id == household_id))
     ).all()
     category_keys = {category.id: category.key for category in categories}
-    receipt_ids = {entry.receipt_id for entry in entries if entry.receipt_id}
+    receipt_ids = {entry.receipt_id for entry, _ in entries if entry.receipt_id}
     receipts = (
         (
             await session.scalars(
@@ -673,13 +745,21 @@ async def recent_financial_context(
     lines: list[str] = []
     entry_ids_by_ref: dict[str, str] = {}
     seen_receipts: set[str] = set()
-    for entry in entries:
+    for entry, transfer in entries:
         if len(lines) >= 24:
             break
         if entry.receipt_id and entry.receipt_id in seen_receipts:
             continue
         ref = f"T{len(lines) + 1}"
         entry_ids_by_ref[ref] = entry.id
+        if transfer:
+            lines.append(
+                f"{ref} | transfer | {entry.description} | "
+                f"debited={format_money(transfer.debited)} {transfer.source_currency} | "
+                f"received={format_money(transfer.received)} {transfer.destination_currency} | "
+                f"expense={format_money(entry.amount_kzt)} KZT | at={entry.occurred_at.isoformat()}"
+            )
+            continue
         if not entry.receipt_id:
             category = category_keys.get(entry.category_id, "none")
             lines.append(

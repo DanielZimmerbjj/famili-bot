@@ -31,22 +31,20 @@ class NbkClient:
         if currency == "KZT":
             return kzt_quote(requested_date)
 
-        last_error: Exception | None = None
         for days_back in range(0, 8):
             rate_date = requested_date - timedelta(days=days_back)
             try:
                 quote = await self._fetch_exact(currency, rate_date)
             except (httpx.HTTPError, ElementTree.ParseError) as exc:
-                last_error = exc
                 logger.warning("NBK rate fetch failed for %s on %s: %s", currency, rate_date, exc)
                 continue
             if quote is not None:
                 return quote
 
-        message = f"NBK has no {currency} rate on or before {requested_date}"
-        if last_error:
-            message = f"{message}: {last_error}"
-        raise RateUnavailableError(message)
+        raise RateUnavailableError(
+            f"Курс {currency} на {requested_date:%d.%m.%Y} недоступен. "
+            "Проверьте код валюты или повторите позже."
+        )
 
     async def _fetch_exact(self, currency: str, rate_date: date) -> RateQuote | None:
         params = {"fdate": rate_date.strftime("%d.%m.%Y")}
@@ -105,7 +103,9 @@ class RateService:
 
         cache_key = (currency, requested_date)
         cached = self._effective_cache.get(cache_key)
-        if cached is not None:
+        if cached is not None and (
+            cached.rate_id is None or await session.get(ExchangeRate, cached.rate_id) is not None
+        ):
             return cached
 
         exact_statement = select(ExchangeRate).where(

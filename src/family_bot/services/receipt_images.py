@@ -50,12 +50,16 @@ def normalize_receipt_image(data: bytes) -> tuple[bytes, str, str]:
 
     try:
         with Image.open(BytesIO(data)) as probe:
+            if probe.width * probe.height > 52_000_000:
+                raise ReceiptImageError("Уменьшите фотографию чека до 52 мегапикселей.")
             image_format = (probe.format or "").upper()
             probe.verify()
         with Image.open(BytesIO(data)) as metadata:
             orientation = metadata.getexif().get(274, 1)
             frame_count = int(getattr(metadata, "n_frames", 1))
-    except (OSError, RuntimeError, UnidentifiedImageError, ValueError) as exc:
+    except ReceiptImageError:
+        raise
+    except (OSError, RuntimeError, Image.DecompressionBombError, ValueError, SyntaxError) as exc:
         raise ReceiptImageError("Файл не является читаемым изображением") from exc
 
     direct = OPENAI_IMAGE_MIMES.get(image_format)

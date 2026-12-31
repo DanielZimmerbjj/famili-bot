@@ -7,7 +7,15 @@ from decimal import Decimal
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from family_bot.models import AuditLog, BudgetCycle, Household, LedgerEntry, Receipt, utcnow
+from family_bot.models import (
+    AuditLog,
+    BankTransfer,
+    BudgetCycle,
+    Household,
+    LedgerEntry,
+    Receipt,
+    utcnow,
+)
 from family_bot.services.ledger import (
     LedgerError,
     get_category,
@@ -92,6 +100,8 @@ async def _target(
     )
     if original is None:
         raise LedgerError("Операция не найдена.")
+    if await session.scalar(select(BankTransfer.id).filter_by(entry_id=original.id)):
+        raise LedgerError("Измените комиссию и суммы в самом переводе через историю.")
     previous = await session.scalar(
         select(LedgerEntry).where(
             LedgerEntry.source_event_key == event_key, LedgerEntry.source_item_index == 0
