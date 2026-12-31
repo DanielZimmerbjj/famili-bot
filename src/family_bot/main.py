@@ -24,6 +24,7 @@ from family_bot.mini import router as mini_router
 from family_bot.models import Household, Member, ProcessedUpdate
 from family_bot.services import relay
 from family_bot.services.cycles import get_current_cycle, seed_all_households
+from family_bot.services.dialogue_check import start_dialogue_check
 from family_bot.services.expense_ai import ExpenseInterpreter
 from family_bot.services.plan import AnnualPlan, import_plan
 from family_bot.services.rates import RateService
@@ -82,6 +83,7 @@ def create_app() -> FastAPI:
         expense_interpreter = ExpenseInterpreter(
             api_key=settings.openai_key,
             intent_model=settings.openai_intent_model,
+            reasoning_effort=settings.openai_intent_effort,
             fallback_model=settings.openai_fallback_model,
             transcription_model=settings.openai_transcription_model,
             default_currency=settings.default_spending_currency,
@@ -192,9 +194,14 @@ def create_app() -> FastAPI:
             scheduler_task=scheduler_task,
             polling_task=polling_task,
         )
+        check = start_dialogue_check(settings, expense_interpreter)
         try:
             yield
         finally:
+            if check is not None:
+                check.cancel()
+                with suppress(asyncio.CancelledError):
+                    await check
             if polling_task is not None:
                 with suppress(RuntimeError):
                     await dispatcher.stop_polling()

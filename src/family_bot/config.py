@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 from pydantic import Field, SecretStr, field_validator
@@ -61,6 +62,7 @@ class Settings(BaseSettings):
     openai_receipt_model: str = "gpt-5.6-terra"
     openai_fallback_model: str = "gpt-5.6-sol"
     openai_intent_model: str = "gpt-5.6-terra"
+    openai_intent_effort: Literal["low", "medium", "high", "xhigh"] = "xhigh"
     openai_transcription_model: str = "gpt-4o-mini-transcribe"
     openai_timeout_seconds: float = 90.0
 

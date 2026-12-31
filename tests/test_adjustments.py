@@ -1,5 +1,5 @@
 import asyncio
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -22,6 +22,7 @@ from family_bot.services.adjustments import (
     ensure_receipt_adjustable,
     refund,
     refunded_amounts,
+    reimburse,
 )
 from family_bot.services.cycles import get_current_cycle, seed_household
 from family_bot.services.ledger import (
@@ -36,7 +37,7 @@ from family_bot.services.ledger import (
     post_goal_expense,
     post_income,
 )
-from family_bot.services.rates import RateService
+from family_bot.services.rates import RateService, RateUnavailableError
 
 NOW = datetime(2026, 8, 29, 12, tzinfo=UTC)
 
@@ -75,6 +76,66 @@ async def budget(tmp_path):
         yield factory, household, cycle, purchase.entry
     finally:
         await engine.dispose()
+
+
+async def test_reimbursement_deduplication_uses_family_day_and_preserves_audit(budget):
+    factory, household, cycle, _ = budget
+    opts = dict(
+        amount=Decimal("270"),
+        currency="KZT",
+        description="Доля",
+        actor_id=42,
+        event_key="original",
+        local_now=NOW,
+        rate_service=RateService(),
+        category=None,
+    )
+    async with factory.begin() as session:
+
+        async def post(**changes):
+            return await reimburse(session, household, cycle, **(opts | changes))
+
+        first, created = await post()
+        assert created and first.amount_kzt == -270
+        assert await post(distinct=True) == (first, False)
+        assert await post(event_key="repeat", actor_id=43) == (first, False)
+        with pytest.raises(LedgerError):
+            await post(event_key="foreign", actor_id=999)
+        # The calendar day changes at 17:00 UTC in Bangkok.
+        other, created = await post(event_key="midnight", local_now=NOW + timedelta(hours=5))
+        assert created and other.id != first.id
+        audits = list(
+            await session.scalars(select(AuditLog).filter_by(action="ledger_reimbursement"))
+        )
+        assert {log.entity_id for log in audits} == {first.id, other.id}
+
+
+async def test_display_rate_outage_preserves_exact_kzt_credit_but_never_guesses_source(budget):
+    factory, household, cycle, _ = budget
+
+    class Offline:
+        async def fetch(self, currency, requested_date):
+            raise RateUnavailableError
+
+    async with factory.begin() as session:
+        category = await get_category(session, household.id, "cafe")
+        opts = dict(
+            amount=Decimal("50"),
+            description="Доля",
+            actor_id=42,
+            local_now=NOW + timedelta(days=9),
+            rate_service=RateService(Offline()),
+            category=category,
+        )
+        entry, created = await reimburse(
+            session, household, cycle, currency="KZT", event_key="known", **opts
+        )
+        assert created and entry.amount_kzt == -50 and entry.envelope_amount is None
+        with pytest.raises(RateUnavailableError):
+            await reimburse(session, household, cycle, currency="USD", event_key="unknown", **opts)
+        assert not await session.scalar(
+            select(LedgerEntry.id).filter_by(source_event_key="unknown")
+        )
 
 
 async def test_partial_refund_preserves_rounding_and_cycle_totals(budget):

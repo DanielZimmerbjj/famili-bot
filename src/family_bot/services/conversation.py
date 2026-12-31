@@ -27,7 +27,12 @@ from family_bot.models import (
     ReceiptItem,
     SavingsGoal,
 )
-from family_bot.services.adjustments import ensure_receipt_adjustable, refund, refunded_amounts
+from family_bot.services.adjustments import (
+    ensure_receipt_adjustable,
+    refund,
+    refunded_amounts,
+    reimburse,
+)
 from family_bot.services.cycles import get_current_cycle
 from family_bot.services.expense_ai import (
     ExpenseInterpretation,
@@ -117,10 +122,13 @@ async def process_message(
                 f"saved={balance}, paid={paid.get(goal.id, 0)}, due={goal.next_due_date}"
             )
         ctx = await recent_financial_context(session, household.id)
-        history = await turns(session, household.id, user_id, 4)
+        history = await turns(session, household.id, user_id, 8)
         context = [f"Today {local_now.date()} in {household.timezone}"]
         for turn in history:
-            context.append(f"Earlier: {turn.question[:500]} / {plain(turn.answer)[:500]}")
+            context.append(
+                f"Earlier {turn.created_at.isoformat()}: "
+                f"{turn.question[:500]} / {plain(turn.answer)[:500]}"
+            )
         cycle = await session.scalar(
             select(BudgetCycle).where(
                 BudgetCycle.household_id == household.id, BudgetCycle.status == "open"
@@ -137,6 +145,27 @@ async def process_message(
         if household.spending_plan:
             context.append(f"Planning assumptions only, KZT: {household.spending_plan}")
         context.append(ctx.prompt or "No transactions")
+        credits = await session.execute(
+            select(LedgerEntry, Category.key)
+            .outerjoin(
+                Category,
+                (Category.id == LedgerEntry.category_id) & (Category.household_id == household.id),
+            )
+            .where(
+                LedgerEntry.household_id == household.id,
+                LedgerEntry.status == "posted",
+                LedgerEntry.entry_type == "expense",
+                LedgerEntry.original_amount < 0,
+            )
+            .order_by(LedgerEntry.created_at.desc())
+            .limit(8)
+        )
+        for credit, key in credits:
+            context.append(
+                f"Already credited (read-only) {credit.occurred_at.isoformat()} | "
+                f"{credit.description[:100]} | {-credit.original_amount} "
+                f"{credit.original_currency} | category={key or 'none'}"
+            )
         pending = await pending_slip(session, household.id, user_id)
         if pending and pending.extraction:
             context.append(
@@ -174,6 +203,63 @@ async def process_message(
         if len(turn.answer.encode("utf-16-le")) > 8000:
             turn.answer = escape(plain(turn.answer)[:680]) + "… Подробности в истории операций."
         return turn.answer
+
+
+async def apply_reimbursements(
+    session,
+    deps,
+    household,
+    cycle,
+    user_id,
+    interpretation,
+    category_by_key,
+    local_now,
+    source_event_key,
+    *,
+    default_category=None,
+):
+    items = interpretation.items
+    if interpretation.full_refund or not items or len(items) > 30:
+        return "Сколько именно вернули и в какой валюте? Пока ничего не менял."
+    # Validate the whole split before writing even the first line.
+    for item in items:
+        if item.amount is None or item.currency is None:
+            if item.amount is not None:
+                return "В какой валюте вернули деньги?"
+            return "Какую сумму вернули?" if item.currency else "Сколько вернули и в какой валюте?"
+        if item.category_key is not None and item.category_key not in category_by_key:
+            return "Не нашёл эту категорию. Вычесть из общих расходов?"
+    lines = []
+    for index, item in enumerate(items):
+        category = category_by_key.get(item.category_key, default_category)
+        title = (item.description or "").strip()
+        credit, created = await reimburse(
+            session,
+            household,
+            cycle,
+            rate_service=deps.rate_service,
+            actor_id=user_id,
+            amount=Decimal(str(item.amount)),
+            currency=item.currency,
+            category=category,
+            description=f"Возмещение · {title}" if title else "Возмещение расходов",
+            event_key=source_event_key,
+            local_now=local_now,
+            distinct=interpretation.distinct_reimbursement is True,
+            item_index=index,
+        )
+        value = f"{format_money(-credit.amount_kzt)} ₸"
+        if credit.original_currency != "KZT":
+            value = f"{format_money(-credit.original_amount)} {credit.original_currency} ({value})"
+        if not created:
+            lines.append(
+                f"{value} уже учтено сегодня. Повторно не вычитал. "
+                "Если это ещё один перевод, так и скажите."
+            )
+            continue
+        source = f"категории «{escape(category.name)}»" if category else "общих расходов"
+        lines.append(f"Вычел {value} из {source}.")
+    return "\n".join([*lines, await budget_line(session, cycle.id)])
 
 
 async def execute(
@@ -219,6 +305,18 @@ async def execute(
         if any(item.target_amount is None for item in interpretation.items):
             return "Сколько нужно накопить? Укажите сумму и валюту."
     cycle = await open_cycle(session, household, deps.settings, local_now)
+    if kind == "reimbursement":
+        return await apply_reimbursements(
+            session,
+            deps,
+            household,
+            cycle,
+            user_id,
+            interpretation,
+            category_by_key,
+            local_now,
+            source_event_key,
+        )
     if kind == "transfer":
         ref = (interpretation.target_entry_ref or "").strip().upper()
         if ref and ref != "ATM":
@@ -297,6 +395,25 @@ async def execute(
                 entry,
                 category_by_key,
             )
+        item = interpretation.items[0] if len(interpretation.items) == 1 else None
+        if item and item.currency and normalize_currency(item.currency) != entry.original_currency:
+            if entry.entry_type != "expense" or interpretation.full_refund:
+                raise LedgerError("Уточните сумму возмещения и валюту.")
+            category = next(
+                (c for c in category_by_key.values() if c.id == entry.category_id), None
+            )
+            return await apply_reimbursements(
+                session,
+                deps,
+                household,
+                cycle,
+                user_id,
+                interpretation,
+                category_by_key,
+                local_now,
+                source_event_key,
+                default_category=category,
+            )
         if entry.receipt_id:
             others = await session.scalar(
                 select(LedgerEntry.id)
@@ -312,12 +429,9 @@ async def execute(
                 raise LedgerError(
                     "У чека несколько списаний. Выберите конкретное в истории для возврата."
                 )
-        item = interpretation.items[0] if len(interpretation.items) == 1 else None
         amount = Decimal(str(item.amount)) if item and item.amount else None
         if len(interpretation.items) > 1 or (not interpretation.full_refund and not amount):
             raise LedgerError("Сколько денег вернули? Укажите сумму или скажите «полностью».")
-        if item and item.currency and normalize_currency(item.currency) != entry.original_currency:
-            raise LedgerError(f"Укажите возврат в {entry.original_currency}.")
         posted = await refund(
             session,
             household,

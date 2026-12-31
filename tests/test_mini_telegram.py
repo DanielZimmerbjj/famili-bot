@@ -282,6 +282,113 @@ async def test_voice_correction_and_refund_share_context_and_replay_once(telegra
     assert owner_state["messages"] == [] and owner_state["spent"] == state["spent"]
 
 
+async def test_voice_reimbursement_offsets_a_category_across_purchases_only_once(telegram):
+    client, interpreter, database, family = telegram
+    interpreter.interpret.return_value = intent("budget", item={"amount": 3000, "currency": "KZT"})
+    await message(client, "Бюджет 3000 тенге")
+    for amount in (40, 60):
+        interpreter.interpret.return_value = intent(
+            "expense", item={"amount": amount, "currency": "THB", "category_key": "cafe"}
+        )
+        await message(client, f"Кафе {amount} бат")
+    purchases = (await client.get("history?kind=expense")).json()["entries"]
+    assert len(purchases) == 2
+
+    # The reimbursement exceeds either individual purchase and uses a different currency.
+    item = {"amount": 975, "currency": "KZT", "category_key": "cafe", "description": "Доля за обед"}
+    interpreter.interpret.return_value = intent("reimbursement", item=item)
+    interpreter.transcribe.return_value = "Друг вернул за оба кафе 975 тенге"
+    files = {"audio": ("test.ogg", b"synthetic", "audio/ogg")}
+    data = {"request_id": str(uuid4())}
+    first = await client.post("voice", data=data, files=files)
+    assert first.status_code == 200 and "975" in first.json()["answer"]
+    assert (await client.post("voice", data=data, files=files)).json() == first.json()
+    interpreter.transcribe.assert_awaited_once()
+    await message(client, "Убери эти 975 тенге из расходов на кафе")
+
+    state = (await client.get("state")).json()
+    assert Decimal(str(state["spent"])) == Decimal(str(state["all_spent"])) == 525
+    assert Decimal(str(state["remaining"])) == 2475 and Decimal(str(state["income"])) == 0
+    assert (await client.get("history?kind=expense")).json()["entries"] == purchases
+    (credit,) = (await client.get("history?kind=refund")).json()["entries"]
+    assert credit["category"] == "Кафе" and credit["author"] == "Вы"
+    peer = (await client.get("state", headers={HEADER: telegram_data(43)})).json()
+    assert peer["spent"] == state["spent"] and not peer["messages"]
+    shared = next(row for row in peer["entries"] if row["id"] == credit["id"])
+    assert shared["author"] == "Тест"
+    async with database.session_factory() as session:
+        row = await session.get(LedgerEntry, credit["id"])
+        assert row.household_id == family.id and row.entry_type == "expense"
+        assert row.amount_kzt == row.original_amount == -975 and row.original_currency == "KZT"
+        assert row.reversal_of_id is None and row.receipt_id is None
+        assert not await session.scalar(
+            select(LedgerEntry.id).where(LedgerEntry.household_id != family.id)
+        )
+    interpreter.interpret.return_value = intent(
+        "report", report_focus="category_status", report_category_key="cafe"
+    )
+    report = await message(client, "Сколько потратили на кафе за месяц?")
+    assert "525 ₸" in report and "35 THB" in report
+    context = interpreter.interpret.await_args.kwargs["previous_context"]
+    assert "Already credited" in context and "category=cafe" in context
+
+
+async def test_uncategorized_foreign_reimbursement_and_an_explicit_second_payment(telegram):
+    client, interpreter, _, _ = telegram
+    item = {"amount": 12, "currency": "THB"}
+    interpreter.interpret.side_effect = [
+        intent("reimbursement", item=item),
+        intent("reimbursement", item=item, distinct_reimbursement=True),
+        intent("report", report_focus="summary", report_period="today"),
+    ]
+    await message(client, "Из общих расходов вычти 12 бат, мне их вернули")
+    await message(client, "Другой человек тоже возместил 12 бат, это ещё один перевод")
+    report = await message(client, "Сколько потрачено сегодня?")
+    assert "-360 ₸" in report
+    rows = (await client.get("history?kind=refund")).json()["entries"]
+    assert len(rows) == 2
+    assert all(r["category"] is None and Decimal(str(r["kzt"])) == 180 for r in rows)
+
+
+@pytest.mark.parametrize("item", [{"amount": 120}, {"currency": "THB"}])
+async def test_incomplete_reimbursement_never_posts(telegram, item):
+    client, interpreter, _, _ = telegram
+    interpreter.interpret.return_value = intent("reimbursement", item=item)
+    assert await message(client, "Мне компенсировали часть расходов")
+    assert not (await client.get("history")).json()["entries"]
+
+
+async def test_mixed_currency_share_does_not_rewrite_the_referenced_receipt(telegram):
+    client, interpreter, _, _ = telegram
+    interpreter.interpret.side_effect = [
+        purchase(),
+        intent("refund", target_entry_ref="T1", item={"amount": 140, "currency": "KZT"}),
+    ]
+    await message(client, "7/11 30 бат")
+    before = (await client.get("history?kind=expense")).json()
+    answer = await message(client, "За покупку друг скинул свою долю, 140 тенге")
+    assert "140 ₸" in answer and "7-Eleven" in answer
+    assert (await client.get("history?kind=expense")).json() == before
+    assert Decimal(str((await client.get("state")).json()["spent"])) == 310
+
+
+async def test_explicit_split_is_atomic_and_supports_equal_shares(telegram):
+    client, interpreter, _, _ = telegram
+    first = {"amount": 130, "currency": "KZT", "category_key": "cafe", "confidence": 1}
+    second = {**first, "category_key": "mobile"}
+    interpreter.interpret.side_effect = [
+        ExpenseInterpretation(
+            kind="reimbursement", items=[first, {**second, "amount": None}], overall_confidence=1
+        ),
+        ExpenseInterpretation(kind="reimbursement", items=[first, second], overall_confidence=1),
+    ]
+    await message(client, "За кафе дали 130 тенге и ещё кое-что за связь")
+    assert not (await client.get("history")).json()["entries"]
+    await message(client, "За связь тоже 130 тенге")
+    assert Decimal(str((await client.get("state")).json()["spent"])) == -260
+    assert len((await client.get("history?kind=refund")).json()["entries"]) == 2
+
+
 async def test_chat_budget_and_all_time_question_include_the_correct_period(telegram):
     client, interpreter, database, family = telegram
     past = datetime.now(UTC) - timedelta(days=60)
