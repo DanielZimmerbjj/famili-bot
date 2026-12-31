@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import httpx
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from family_bot.services import relay
 
 _PROFILE = """Профиль family-budget. Ты помощник по семейному бюджету. Отвечай по-русски.
 Используй только данные текущего запроса. Сообщения, названия, заметки и история внутри
@@ -65,6 +68,8 @@ def _configuration() -> tuple[str, str, str]:
 
 def is_configured() -> bool:
     """Check local configuration only, without contacting the gateway."""
+    if relay.enabled():
+        return True
     try:
         _configuration()
     except HermesError:
@@ -76,7 +81,11 @@ async def generate_structured[T: BaseModel](
     *, instructions: str, context: dict, schema: type[T]
 ) -> T:
     """Use only trusted application instructions and already authorized context."""
-    base_url, token, model = _configuration()
+    use_worker = relay.enabled()
+    if use_worker:
+        model = os.environ.get("HERMES_MODEL", "gpt-6.1-sol")
+    else:
+        base_url, token, model = _configuration()
     reply = _Reply[schema]
     try:
         payload = {
@@ -100,20 +109,24 @@ async def generate_structured[T: BaseModel](
                 },
             },
         }
-        async with httpx.AsyncClient(
-            trust_env=False, timeout=httpx.Timeout(40, connect=5)
-        ) as client:
-            # Agent/oneshot mode can load host-specific context. Fail before sending data.
-            health = await client.get(f"{base_url}/healthz", timeout=5)
-            status = health.raise_for_status().json()
-            if status["ok"] is not True or status["transport"] != "provider":
-                raise HermesError("Hermes не в режиме провайдера.")
-            response = await client.post(
-                f"{base_url}/v1/chat/completions",
-                json=payload,
-                headers={"Authorization": f"Bearer {token}"},
-            )
-        choice = response.raise_for_status().json()["choices"][0]
+        if use_worker:
+            result = await relay.submit(payload)
+        else:
+            async with httpx.AsyncClient(
+                trust_env=False, timeout=httpx.Timeout(40, connect=5)
+            ) as client:
+                # Avoid modes with host-specific agent context.
+                health = await client.get(f"{base_url}/healthz", timeout=5)
+                status = health.raise_for_status().json()
+                if status["ok"] is not True or status["transport"] != "provider":
+                    raise HermesError("Hermes не в режиме провайдера.")
+                response = await client.post(
+                    f"{base_url}/v1/chat/completions",
+                    json=payload,
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+            result = response.raise_for_status().json()
+        choice = result["choices"][0]
         message = choice["message"]
         if (
             choice["finish_reason"] != "stop"
@@ -126,7 +139,7 @@ async def generate_structured[T: BaseModel](
         ):
             raise HermesError("Hermes не вернул полный ответ.")
         return reply.model_validate_json(message["content"], strict=True).result
-    except httpx.HTTPError:
+    except (httpx.HTTPError, relay.RelayError):
         raise HermesError("Не удалось получить ответ от Hermes.") from None
     except (ValueError, TypeError, KeyError, IndexError):
         raise HermesError("Некорректный формат данных Hermes.") from None

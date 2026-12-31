@@ -21,6 +21,7 @@ from family_bot.config import Settings, get_settings
 from family_bot.database import Database
 from family_bot.mini import router as mini_router
 from family_bot.models import Household, Member, ProcessedUpdate
+from family_bot.services import relay
 from family_bot.services.cycles import get_current_cycle, seed_all_households
 from family_bot.services.expense_ai import ExpenseInterpreter
 from family_bot.services.plan import AnnualPlan, import_plan
@@ -209,6 +210,8 @@ def create_app() -> FastAPI:
             await database.dispose()
 
     app = FastAPI(title=settings.app_name, lifespan=lifespan)
+    if relay.enabled():
+        app.include_router(relay.router)
     if not settings.staged_boot:
         app.include_router(mini_router)
     app.mount("/app", StaticFiles(directory=Path(__file__).with_name("web"), html=True), name="app")
@@ -234,8 +237,10 @@ def create_app() -> FastAPI:
         return {"status": "ok"}
 
     @app.get("/health/ready")
-    async def ready(request: Request) -> dict[str, str]:
+    async def ready(request: Request) -> dict:
         revision = {"revision": settings.revision} if settings.revision else {}
+        if relay.enabled():
+            revision["hermes"] = relay.get_status()
         if settings.staged_boot:
             return {"status": "staged", **revision}
         runtime: Runtime = request.app.state.runtime

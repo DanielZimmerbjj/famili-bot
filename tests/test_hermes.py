@@ -79,6 +79,29 @@ async def test_stateless_profile_and_nested_kind(gateway):
     assert "kind" in schema["$defs"]["_Plan"]["properties"]
 
 
+async def test_worker_uses_same_validated_contract_without_direct_access(gateway, monkeypatch):
+    from family_bot.services import relay
+
+    calls = []
+
+    async def request(payload):
+        calls.append(payload)
+        return gateway["completion"]
+
+    monkeypatch.setattr(relay, "enabled", lambda: True)
+    monkeypatch.setattr(relay, "submit", request)
+    monkeypatch.delenv("HERMES_BASE_URL")
+    monkeypatch.delenv("HERMES_API_KEY")
+    assert is_configured()
+    assert await _ask() == _Plan(kind="expense", amount=15)
+    assert calls[0]["response_format"]["json_schema"]["name"] == "family_budget"
+    assert calls[0]["tool_choice"] == "none"
+    gateway["completion"] = _completion(tool_calls=[{"function": "unexpected"}])
+    with pytest.raises(HermesError):
+        await _ask()
+    assert not gateway["requests"]
+
+
 async def test_file_has_priority_and_is_reread_on_rotation(gateway, monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_BASE_URL", "https://gateway.example")
     token_file = tmp_path / "token"
