@@ -111,6 +111,15 @@ async def test_group_button_on_launch_reports_and_free_text(group):
     assert answer.text == "Записал"
 
 
+async def test_button_after_botfather_enable_while_polling(group):
+    group.get_me.return_value = group.me.model_copy(update={"has_main_web_app": False})
+    await group.bot.me()
+    group.get_me.return_value = group.me
+    answer = await group.feed("Бюджет")
+    assert answer.reply_markup.inline_keyboard[0][0].url.endswith("?startapp=family")
+    assert "Запустить" not in answer.text
+
+
 async def test_fallback_to_private_launch_and_remove_private_keyboard(group):
     group.get_me.return_value = group.me.model_copy(update={"has_main_web_app": False})
     answer = await group.feed("Бюджет", actor=46)

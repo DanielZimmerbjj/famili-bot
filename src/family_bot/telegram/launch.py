@@ -35,6 +35,13 @@ async def launch_keyboard(
         # Bot.me caches getMe for this process. Never expose the raw app URL
         # in a group: it would open outside Telegram without signed initData.
         me = await bot.me()
+        if not me.has_main_web_app:
+            # Polling may have cached the profile before BotFather enabled the app.
+            # A stale negative must not keep sending the family to a private chat.
+            try:
+                me = await bot.get_me(request_timeout=3)
+            except Exception as exc:
+                logger.warning("Could not refresh app availability (%s)", type(exc).__name__)
         if not me.username:
             raise ValueError("Telegram bot username is missing")
         query = "startapp=family" if me.has_main_web_app else "start=app"
