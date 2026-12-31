@@ -1,10 +1,12 @@
 """Local Mini App tests with synthetic Telegram data and no external services."""
 
 import hmac
+import io
 import json
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from time import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from urllib.parse import urlencode
 from uuid import uuid4
@@ -13,11 +15,13 @@ import httpx
 import pytest
 from aiogram import Bot, Dispatcher
 from aiogram.types import Update, User
+from PIL import Image
+from sqlalchemy import select
 
-from family_bot import main
+from family_bot import main, mini
 from family_bot.config import Settings
 from family_bot.database import Database
-from family_bot.models import Base, BudgetCycle, LedgerEntry, Member
+from family_bot.models import Base, BudgetCycle, LedgerEntry, Member, MiniSession
 from family_bot.services.cycles import get_current_cycle, seed_household
 from family_bot.services.expense_ai import ExpenseInterpretation, ExpenseInterpreter
 from family_bot.services.money import RateQuote
@@ -128,6 +132,94 @@ async def test_telegram_session_role_and_membership(telegram):
         response = await client.get("state", headers={HEADER: data})
         assert response.status_code == status
     interpreter.interpret.assert_not_called()
+
+
+async def test_resume_with_same_launch_voice_and_photo(telegram, monkeypatch, tmp_path):
+    client, interpreter, database, _ = telegram
+    app = client._transport.app
+    app.state.deps.settings.receipt_storage_path = tmp_path
+    initial = await client.get("state")
+    key = initial.headers[mini.SESSION_HEADER]
+    client.headers[mini.SESSION_HEADER] = key
+    async with database.session_factory() as session:
+        stored = (await session.scalars(select(MiniSession))).one()
+        assert stored.token_digest != key
+    start = datetime.now(UTC)
+
+    class Clock(datetime):
+        hours = 2
+
+        @classmethod
+        def now(cls, tz=None):
+            return (start + timedelta(hours=cls.hours)).astimezone(tz)
+
+    monkeypatch.setattr(mini, "datetime", Clock)
+    for invalid in [
+        {mini.SESSION_HEADER: ""},
+        {mini.SESSION_HEADER: "old"},
+        {HEADER: telegram_data(43)},
+        {HEADER: telegram_data(42, age=10)},
+    ]:
+        assert (await client.get("state", headers=invalid)).status_code == 401
+    assert (await client.get("state")).status_code == 200
+    interpreter.transcribe.return_value = "30 бат в 7-Eleven"
+    interpreter.interpret.return_value = purchase()
+    files = {"audio": ("audio.ogg", b"test", "audio/ogg")}
+    form = {"request_id": str(uuid4())}
+    for _ in range(2):
+        assert (await client.post("voice", data=form, files=files)).status_code == 200
+    interpreter.transcribe.assert_awaited_once()
+    assert len((await client.get("history")).json()["entries"]) == 1
+    image = io.BytesIO()
+    Image.new("RGB", (512, 512)).save(image, "JPEG")
+    result = await client.post(
+        "receipt",
+        data={"request_id": str(uuid4())},
+        files={"photo": ("test.jpg", image.getvalue(), "image/jpeg")},
+    )
+    assert result.status_code == 200, result.text
+    rid = result.json()["receipt_id"]
+    assert (await client.get(f"receipt/{rid}")).status_code == 200
+    Clock.hours = 25
+    assert (await client.get("history")).status_code == 401
+    assert (await client.post("voice", data=form, files=files)).status_code == 401
+
+
+async def test_family_launch_verified_member_and_private_turns(telegram):
+    client, interpreter, database, family = telegram
+    bot = AsyncMock()
+    client._transport.app.state.runtime = SimpleNamespace(bot=bot)
+    owner = await client.get("state")
+    assert owner.json()["member_count"] == 2
+    new_user = telegram_data(47)
+    for actor, status in [(47, "left"), (48, "member"), (47, "kicked"), (44, "member")]:
+        bot.get_chat_member.return_value = SimpleNamespace(
+            user=SimpleNamespace(id=actor), status=status
+        )
+        data = telegram_data(44) if actor == 44 else new_user
+        assert (await client.get("state", headers={HEADER: data})).status_code == 403
+    bot.get_chat_member.return_value = SimpleNamespace(user=SimpleNamespace(id=47), status="member")
+    initial = await client.get("state", headers={HEADER: new_user})
+    assert initial.json()["member_count"] == 3 and not initial.json()["owner"]
+    bot.get_chat_member.assert_awaited_with(-101, 47)
+    newcomer = {HEADER: new_user, mini.SESSION_HEADER: initial.headers[mini.SESSION_HEADER]}
+    interpreter.interpret.return_value = purchase()
+    await message(client, "30 бат в 7-Eleven")
+    mine = (await client.get("state")).json()
+    other = (await client.get("state", headers=newcomer)).json()
+    assert other["messages"] == [] and mine["messages"]
+    assert other["spent"] == mine["spent"]
+    assert other["entries"][0]["id"] == mine["entries"][0]["id"]
+    assert mine["entries"][0]["author"] == "Вы"
+    assert other["entries"][0]["author"] == "Тест"
+    assert (await client.get("history", headers=newcomer)).json()["entries"] == other["entries"]
+    async with database.session_factory.begin() as session:
+        member = await session.scalar(
+            select(Member).filter_by(household_id=family.id, telegram_user_id=47)
+        )
+        member.active = False
+    assert (await client.get("history", headers=newcomer)).status_code == 403
+    assert (await client.get("state", headers=newcomer)).status_code == 403
 
 
 async def test_voice_correction_and_refund_share_context_and_replay_once(telegram):

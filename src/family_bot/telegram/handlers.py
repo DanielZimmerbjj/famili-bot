@@ -13,10 +13,7 @@ from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
     ErrorEvent,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
     Message,
-    WebAppInfo,
 )
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
@@ -62,6 +59,7 @@ from family_bot.services.receipts import (
 from family_bot.services.reports import build_chart, build_report, build_spending_answer
 from family_bot.services.text_parser import match_category
 from family_bot.telegram.keyboards import cycle_close_keyboard, main_menu_keyboard
+from family_bot.telegram.launch import launch_keyboard, launch_text, response_keyboard
 
 FIX_RE = re.compile(
     r"^/(?:fix|исправить)\s+(?P<receipt>[0-9a-f-]{36})\s+(?P<item>\d+)\s+(?P<category>.+)$",
@@ -111,6 +109,7 @@ GOAL_COMMAND_RE = simple_command_pattern(
     plain=("цель", "накопления", "🎯 Накопления"),
 )
 HELP_COMMAND_RE = simple_command_pattern("start", "help", "помощь", plain=("помощь", "❓ Помощь"))
+APP_COMMAND_RE = simple_command_pattern("app", plain=("бюджет", "открыть бюджет"))
 CLOSE_COMMAND_RE = simple_command_pattern(
     "close",
     "rollover",
@@ -143,8 +142,36 @@ class TelegramDependencies:
     expense_interpreter: ExpenseInterpreter
 
 
+async def _message_keyboard(message: Message, settings: Settings):
+    if not settings.webapp_url:
+        return main_menu_keyboard()
+    return await response_keyboard(message.bot, settings, private=message.chat.type == "private")
+
+
 def build_router(deps: TelegramDependencies) -> Router:
     router = Router(name="family-budget")
+
+    @router.message(F.left_chat_member)
+    async def member_left(message: Message) -> None:
+        # A link or an open WebView must not keep a former participant signed in.
+        departed = message.left_chat_member
+        if (
+            not departed
+            or departed.is_bot
+            or message.chat.type not in {"group", "supergroup"}
+            or message.chat.id != deps.settings.telegram_allowed_chat_id
+        ):
+            return
+        async with deps.session_factory.begin() as session:
+            family = await session.scalar(
+                select(Household).filter_by(telegram_chat_id=message.chat.id).with_for_update()
+            )
+            if family:
+                await session.execute(
+                    update(Member)
+                    .filter_by(household_id=family.id, telegram_user_id=departed.id)
+                    .values(active=False)
+                )
 
     @router.message(F.text.regexp(IDS_COMMAND_RE))
     async def setup_ids(message: Message) -> None:
@@ -169,58 +196,28 @@ def build_router(deps: TelegramDependencies) -> Router:
         if owner_id is None or message.from_user.id != owner_id:
             await message.reply("Первичную настройку может запустить только владелец.")
             return
-        async with deps.session_factory() as session, session.begin():
-            household = await seed_household(
-                session,
-                deps.settings,
-                message.chat.id,
-                owner_id,
-            )
-            await get_current_cycle(
-                session,
-                household,
-                datetime.now(deps.settings.timezone).date(),
-                deps.settings.financial_cycle_start_day,
-            )
+        if await authorize_message(message, deps, owner_only=True) is None:
+            return
         await message.reply(
             "✅ <b>Семейная группа подключена.</b>\n"
             "Теперь любой участник группы может присылать чеки, голосовые или "
             "писать финансовые операции обычным текстом.",
-            reply_markup=main_menu_keyboard(),
+            reply_markup=await _message_keyboard(message, deps.settings),
         )
 
     @router.message(F.text.regexp(JOIN_COMMAND_RE))
     async def join_household(message: Message) -> None:
         if not deps.settings.setup_mode or message.from_user is None:
             return
-        household = None
-        async with deps.session_factory() as session, session.begin():
-            household = await get_household_by_chat(session, message.chat.id)
-            if household is None:
-                await message.reply(
-                    "Сначала владелец должен отправить в группе <code>/setup</code>."
-                )
-                return
-            existing = await session.scalar(
-                select(Member).where(
-                    Member.household_id == household.id,
-                    Member.telegram_user_id == message.from_user.id,
-                )
-            )
-            if existing is not None:
-                existing.active = True
-                response = "✅ Вы уже подключены к семейному бюджету."
-            else:
-                session.add(
-                    Member(
-                        household_id=household.id,
-                        telegram_user_id=message.from_user.id,
-                        role="member",
-                        display_name=message.from_user.full_name[:120],
-                    )
-                )
-                response = "✅ Вы подключены к семейному бюджету."
-        await message.reply(response, reply_markup=main_menu_keyboard())
+        if message.chat.type not in {"group", "supergroup"}:
+            await message.reply("Напишите «Бюджет» в семейной группе.")
+            return
+        if await authorize_message(message, deps) is None:
+            return
+        await message.reply(
+            "✅ Вы подключены к семейному бюджету.",
+            reply_markup=await _message_keyboard(message, deps.settings),
+        )
 
     @router.message(F.voice)
     async def voice_expense(message: Message) -> None:
@@ -375,7 +372,7 @@ def build_router(deps: TelegramDependencies) -> Router:
                 session, deps.rate_service, household, cycle, local_now.date()
             )
             await session.commit()
-        await message.answer(report, reply_markup=main_menu_keyboard())
+        await message.answer(report, reply_markup=await _message_keyboard(message, deps.settings))
 
     @router.message(F.text.regexp(TODAY_COMMAND_RE))
     async def today(message: Message) -> None:
@@ -415,7 +412,7 @@ def build_router(deps: TelegramDependencies) -> Router:
         )
         await message.answer(
             "\n".join(lines) if entries else "Сегодня расходов пока нет.",
-            reply_markup=main_menu_keyboard(),
+            reply_markup=await _message_keyboard(message, deps.settings),
         )
 
     @router.message(F.text.regexp(INCOME_COMMAND_RE))
@@ -437,7 +434,9 @@ def build_router(deps: TelegramDependencies) -> Router:
             if (household.spending_plan or {}).get("income"):
                 lines.append(f"План {format_money(cycle.expected_income_kzt)} ₸")
             await session.commit()
-        await message.answer("\n".join(lines), reply_markup=main_menu_keyboard())
+        await message.answer(
+            "\n".join(lines), reply_markup=await _message_keyboard(message, deps.settings)
+        )
 
     @router.message(F.text.regexp(CHART_COMMAND_RE))
     async def chart(message: Message) -> None:
@@ -458,7 +457,7 @@ def build_router(deps: TelegramDependencies) -> Router:
         await message.answer_photo(
             BufferedInputFile(payload, filename="family-budget.png"),
             caption="Расходы текущего финансового месяца",
-            reply_markup=main_menu_keyboard(),
+            reply_markup=await _message_keyboard(message, deps.settings),
         )
 
     @router.message(F.text.regexp(GOAL_COMMAND_RE))
@@ -475,35 +474,32 @@ def build_router(deps: TelegramDependencies) -> Router:
             answer = await build_spending_answer(
                 session, household, cycle, now.date(), "current_cycle", "savings"
             )
-        await message.answer(answer, reply_markup=main_menu_keyboard())
+        await message.answer(answer, reply_markup=await _message_keyboard(message, deps.settings))
 
+    @router.message(F.text.regexp(APP_COMMAND_RE))
     @router.message(F.text == "/start app")
     @router.message(F.text.regexp(HELP_COMMAND_RE))
     async def help_message(message: Message) -> None:
         authorization = await authorize_message(message, deps, notify=False)
-        if authorization is None and not deps.settings.setup_mode:
-            return
         if authorization is None:
-            await message.answer(
-                "👋 Бот работает.\n\n"
-                "1. Добавьте его в семейную Telegram-группу.\n"
-                "2. Владелец отправляет в группе <code>/setup</code>.\n"
-                "3. После этого все участники подключаются автоматически."
-            )
-            return
-        if url := deps.settings.webapp_url:
-            if message.chat.type == "private":
-                button = InlineKeyboardButton(text="Открыть бюджет", web_app=WebAppInfo(url=url))
-            else:
-                bot_info = await message.bot.get_me()
-                button = InlineKeyboardButton(
-                    text="Открыть бюджет", url=f"https://t.me/{bot_info.username}?start=app"
+            if message.chat.type == "private" and deps.settings.webapp_url:
+                await message.answer("Для доступа напишите «Бюджет» в своей семейной группе.")
+            elif deps.settings.setup_mode:
+                await message.answer(
+                    "Для настройки владелец бюджета отправляет в семейной группе "
+                    "<code>/setup</code>. Остальные участники подключаются автоматически."
                 )
-            await message.answer(
-                "Запишите расход голосом или текстом, посмотрите историю и цели. "
-                "Чеки можно присылать сюда.",
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[button]]),
-            )
+            return
+        if deps.settings.webapp_url:
+            try:
+                keyboard = await launch_keyboard(
+                    message.bot, deps.settings, private=message.chat.type == "private"
+                )
+            except Exception as exc:
+                logger.warning("Telegram Mini App button unavailable (%s)", type(exc).__name__)
+                await message.answer("Не удалось получить ссылку. Откройте бюджет в меню бота.")
+                return
+            await message.answer(launch_text(keyboard), reply_markup=keyboard)
             return
         await message.answer(
             "<b>Как пользоваться</b>\n"
@@ -521,7 +517,7 @@ def build_router(deps: TelegramDependencies) -> Router:
             "• <code>отложил 50000 тенге на бордерран</code> — фонд.\n\n"
             "• <code>купил билет на бордерран 300000 тенге</code> — списание фонда.\n\n"
             "Используйте кнопки внизу чата — слеш-команды запоминать не нужно.",
-            reply_markup=main_menu_keyboard(),
+            reply_markup=await _message_keyboard(message, deps.settings),
         )
 
     @router.message(F.text.regexp(CLOSE_COMMAND_RE))
@@ -1082,7 +1078,7 @@ async def handle_natural_operation(
     except Exception as exc:
         logger.error("Financial conversation failed (%s)", type(exc).__name__)
         answer = "Помощник недоступен. Проверьте историю и повторите запрос."
-    await message.reply(answer, reply_markup=main_menu_keyboard())
+    await message.reply(answer, reply_markup=await _message_keyboard(message, deps.settings))
 
 
 async def authorize_message(
@@ -1091,84 +1087,93 @@ async def authorize_message(
     owner_only: bool = False,
     notify: bool = True,
 ) -> tuple[Household, int] | None:
-    if message.from_user is None:
+    if (
+        message.from_user is None
+        or getattr(message.from_user, "is_bot", False)
+        or getattr(message, "sender_chat", None) is not None
+    ):
         return None
+    settings = deps.settings
     user_id = message.from_user.id
-    async with deps.session_factory() as session:
-        if message.chat.type == "private":
-            row = (
-                await session.execute(
-                    select(Household, Member)
-                    .join(Member, Member.household_id == Household.id)
-                    .where(
-                        Household.active.is_(True),
-                        Member.telegram_user_id == user_id,
-                        Member.active.is_(True),
-                    )
-                    .order_by(Member.created_at)
-                    .limit(1)
+    chat_id = message.chat.id
+    allowed = settings.telegram_allowed_chat_id
+    private = message.chat.type == "private"
+    if not private and (
+        message.chat.type not in {"group", "supergroup"}
+        or (allowed is not None and allowed != chat_id)
+    ):
+        return None
+
+    member = None
+    async with deps.session_factory.begin() as session:
+        if private:
+            query = (
+                select(Household, Member)
+                .join(Member)
+                .where(
+                    Household.active.is_(True),
+                    Member.active.is_(True),
+                    Member.telegram_user_id == user_id,
                 )
-            ).first()
-            household, member = row if row is not None else (None, None)
+            )
+            if allowed is not None:
+                query = query.where(Household.telegram_chat_id == allowed)
+            rows = (await session.execute(query.limit(2))).all()
+            household, member = rows[0] if len(rows) == 1 else (None, None)
         else:
-            household = await get_household_by_chat(session, message.chat.id)
-            member = None
+            # Lock for the short membership lookup only. Inactive families and
+            # members must stay disabled, even on /setup or /join.
+            household = await session.scalar(
+                select(Household).filter_by(telegram_chat_id=chat_id).with_for_update()
+            )
             if (
                 household is None
-                and message.chat.type in {"group", "supergroup"}
-                and deps.settings.setup_mode
-                and deps.settings.telegram_owner_user_id == user_id
+                and settings.setup_mode
+                and settings.telegram_owner_user_id == user_id
             ):
-                household = await seed_household(
-                    session,
-                    deps.settings,
-                    message.chat.id,
-                    user_id,
-                )
+                household = await seed_household(session, settings, chat_id, user_id)
                 await get_current_cycle(
                     session,
                     household,
-                    datetime.now(deps.settings.timezone).date(),
-                    deps.settings.financial_cycle_start_day,
+                    datetime.now(settings.timezone).date(),
+                    settings.financial_cycle_start_day,
                 )
-                await session.commit()
-            if household is not None:
+            if household is not None and household.active:
                 member = await session.scalar(
-                    select(Member).where(
-                        Member.household_id == household.id,
-                        Member.telegram_user_id == user_id,
-                        Member.active.is_(True),
-                    )
+                    select(Member).filter_by(household_id=household.id, telegram_user_id=user_id)
                 )
-                if member is None and message.chat.type in {"group", "supergroup"}:
+                if member is None:
                     member = Member(
                         household_id=household.id,
                         telegram_user_id=user_id,
                         role="member",
-                        display_name=message.from_user.full_name[:120],
+                        active=True,
                     )
                     session.add(member)
-                    await session.commit()
-        if household is None:
-            if notify:
-                if message.chat.type == "private":
-                    await message.reply(
-                        "Бюджет ещё не привязан. Добавьте бота в семейную группу и "
-                        "отправьте там <code>/setup</code>."
-                    )
-                else:
-                    await message.reply(
-                        "Семейный бюджет в этой группе ещё не настроен. "
-                        "Пусть владелец отправит <code>/setup</code>."
-                    )
-            return None
-        if member is None:
+                if member.active and (title := getattr(message.chat, "title", None)):
+                    household.name = title[:120]
+        if member is not None and member.active:
+            member.display_name = message.from_user.full_name[:120]
+
+    if household is None:
+        if notify:
+            if private:
+                await message.reply("Для доступа напишите «Бюджет» в своей семейной группе.")
+            else:
+                await message.reply(
+                    "Семейный бюджет в этой группе ещё не настроен. "
+                    "Пусть владелец отправит <code>/setup</code>."
+                )
+        return None
+    if member is None or not member.active:
+        if notify:
             await message.reply("Вы не подключены к этому семейному бюджету.")
-            return None
-        if owner_only and member.role != "owner":
+        return None
+    if owner_only and member.role != "owner":
+        if notify:
             await message.reply("Эта команда доступна только владельцу бюджета.")
-            return None
-        return household, user_id
+        return None
+    return household, user_id
 
 
 async def authorize_callback(
@@ -1177,7 +1182,12 @@ async def authorize_callback(
     *,
     owner_only: bool = False,
 ) -> bool:
-    if callback.message is None:
+    allowed = deps.settings.telegram_allowed_chat_id
+    if (
+        callback.message is None
+        or callback.from_user.is_bot
+        or (allowed is not None and callback.message.chat.id != allowed)
+    ):
         return False
     async with deps.session_factory() as session:
         household = await get_household_by_chat(session, callback.message.chat.id)

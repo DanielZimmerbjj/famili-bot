@@ -132,6 +132,13 @@ async def get_current_cycle(
 async def seed_default_household(session: AsyncSession, settings: Settings) -> Household | None:
     if settings.telegram_allowed_chat_id is None:
         return None
+    if await session.scalar(
+        select(Household.id).filter_by(
+            telegram_chat_id=settings.telegram_allowed_chat_id, active=False
+        )
+    ):
+        # A disabled group still owns its unique chat ID. Do not recreate it.
+        return None
 
     return await seed_household(
         session,

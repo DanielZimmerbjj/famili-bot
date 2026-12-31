@@ -19,7 +19,8 @@ from family_bot.services.ledger import cycle_close_breakdown
 from family_bot.services.plan import budget_line, money, totals
 from family_bot.services.rates import RateService
 from family_bot.services.reports import build_report
-from family_bot.telegram.keyboards import cycle_close_keyboard, main_menu_keyboard
+from family_bot.telegram.keyboards import cycle_close_keyboard
+from family_bot.telegram.launch import response_keyboard
 
 logger = logging.getLogger(__name__)
 
@@ -97,13 +98,14 @@ class ReportScheduler:
 
     async def _tick(self) -> None:
         async with self.session_factory() as session:
-            households = list(
-                await session.scalars(
-                    select(Household).where(
-                        Household.active.is_(True), Household.telegram_chat_id.is_not(None)
-                    )
-                )
+            query = select(Household).where(
+                Household.active.is_(True), Household.telegram_chat_id.is_not(None)
             )
+            if self.settings.telegram_allowed_chat_id is not None:
+                query = query.where(
+                    Household.telegram_chat_id == self.settings.telegram_allowed_chat_id
+                )
+            households = list(await session.scalars(query))
         for household in households:
             now = datetime.now(ZoneInfo(household.timezone))
             jobs = [self._alert_once]
@@ -149,7 +151,7 @@ class ReportScheduler:
                     household.telegram_chat_id,
                     f"<b>Достигли {level}% бюджета месяца</b>\n"
                     + await budget_line(session, cycle.id),
-                    reply_markup=main_menu_keyboard(),
+                    reply_markup=await response_keyboard(self.bot, self.settings),
                 )
                 _completed(run)
             return
@@ -163,7 +165,9 @@ class ReportScheduler:
         )
         text = await build_report(session, self.rate_service, household, cycle, now.date())
         await self.bot.send_message(
-            household.telegram_chat_id, text, reply_markup=main_menu_keyboard()
+            household.telegram_chat_id,
+            text,
+            reply_markup=await response_keyboard(self.bot, self.settings),
         )
         _completed(run)
 

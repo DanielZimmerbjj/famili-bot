@@ -5,16 +5,17 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-from datetime import UTC, date, datetime
+import secrets
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Literal
 from uuid import NAMESPACE_URL, UUID, uuid5
 from zoneinfo import ZoneInfo
 
 from aiogram.utils.web_app import safe_parse_webapp_init_data
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from sqlalchemy import or_, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 from starlette.datastructures import UploadFile
@@ -27,6 +28,7 @@ from family_bot.models import (
     Household,
     LedgerEntry,
     Member,
+    MiniSession,
     Receipt,
     ReceiptImage,
     SavingsGoal,
@@ -54,6 +56,7 @@ from family_bot.services.plan import (
     import_plan,
     money,
     purchase_payments,
+    savings_progress,
     set_budget,
     totals,
 )
@@ -67,7 +70,46 @@ MAX_AUDIO = 8 * 1024 * 1024
 MAX_PHOTO = 16 * 1024 * 1024
 
 
-async def principal(request: Request) -> tuple[Household, int, bool]:
+SESSION_HEADER = "X-Mini-Session"
+SESSION_LIFETIME = timedelta(hours=24)
+EXPIRED = "Срок входа истёк. Закройте мини-приложение и откройте бюджет снова в Telegram."
+
+
+def _digest(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+async def _join_group(request: Request, actor: int) -> bool:
+    """Accept only Telegram's confirmation for the configured group, never a launch URL."""
+    deps = request.app.state.deps
+    chat_id = deps.settings.telegram_allowed_chat_id
+    bot = getattr(getattr(request.app.state, "runtime", None), "bot", None)
+    if not bot or not chat_id or chat_id >= 0:
+        return False
+    try:
+        async with asyncio.timeout(5):
+            result = await bot.get_chat_member(chat_id, actor)
+        if result.user.id != actor or result.status not in {"creator", "administrator", "member"}:
+            return False
+    except Exception as exc:
+        logger.warning("Group membership lookup unavailable (%s)", type(exc).__name__)
+        return False
+    async with deps.session_factory.begin() as session:
+        household = await session.scalar(
+            select(Household).filter_by(active=True, telegram_chat_id=chat_id).with_for_update()
+        )
+        if not household:
+            return False
+        member = await session.scalar(
+            select(Member).filter_by(household_id=household.id, telegram_user_id=actor)
+        )
+        if member is not None:
+            return member.active
+        session.add(Member(household_id=household.id, telegram_user_id=actor, role="member"))
+        return True
+
+
+async def principal(request: Request, response: Response) -> tuple[Household, int, bool]:
     deps = request.app.state.deps
     settings = deps.settings
     data = request.headers.get("X-Telegram-Init-Data", "")
@@ -75,14 +117,18 @@ async def principal(request: Request) -> tuple[Household, int, bool]:
         if not data or not settings.bot_token:
             raise ValueError
         auth = safe_parse_webapp_init_data(settings.bot_token, data)
-        age = (datetime.now(UTC) - auth.auth_date).total_seconds()
-        if not auth.user or auth.user.is_bot or not -30 <= age <= 3600:
+        now = datetime.now(UTC)
+        age = (now - auth.auth_date).total_seconds()
+        if not auth.user or auth.user.is_bot or age < -30:
             raise ValueError
     except (ValueError, TypeError, KeyError, UnicodeError, AttributeError):
         raise HTTPException(401, "Откройте бюджет заново из меню бота в Telegram.") from None
     actor = auth.user.id
+    launch = _digest(data)
+    token = request.headers.get(SESSION_HEADER, "")
+    opening = request.url.path == "/api/mini/state"
     query = (
-        select(Household, Member.role)
+        select(Household, Member)
         .join(Member)
         .where(
             Household.active.is_(True), Member.active.is_(True), Member.telegram_user_id == actor
@@ -90,14 +136,44 @@ async def principal(request: Request) -> tuple[Household, int, bool]:
     )
     if settings.telegram_allowed_chat_id is not None:
         query = query.where(Household.telegram_chat_id == settings.telegram_allowed_chat_id)
-    async with deps.session_factory() as session:
+    async with deps.session_factory.begin() as session:
+        member_id = None
+        if token:
+            member_id = await session.scalar(
+                select(MiniSession.member_id)
+                .filter_by(token_digest=_digest(token), launch_digest=launch)
+                .where(MiniSession.expires_at > now)
+            )
+        if age > 3600 and not member_id:
+            raise HTTPException(401, EXPIRED)
+        if member_id:
+            query = query.where(Member.id == member_id)
         rows = (await session.execute(query.limit(2))).all()
+    if not rows and opening and not member_id and await _join_group(request, actor):
+        async with deps.session_factory() as session:
+            rows = (await session.execute(query.limit(2))).all()
     if len(rows) != 1:
         raise HTTPException(
-            403, "Нет доступа к семейному бюджету. Напишите боту в семейной группе."
+            403, "Нет доступа к бюджету. Напишите «Бюджет» в семейной группе и откройте его снова."
         )
-    household, role = rows[0]
-    return household, actor, role == "owner"
+    household, member = rows[0]
+    if opening and not member_id:
+        # Issue only for fresh signed launch data. Repeated reads never extend expiry.
+        token = secrets.token_urlsafe(32)
+        async with deps.session_factory.begin() as session:
+            await session.execute(delete(MiniSession).where(MiniSession.expires_at <= now))
+            session.add(
+                MiniSession(
+                    token_digest=_digest(token),
+                    launch_digest=launch,
+                    member_id=member.id,
+                    expires_at=now + SESSION_LIFETIME,
+                )
+            )
+            session.add(member)
+            member.display_name = auth.user.first_name.strip()[:120] or member.display_name
+        response.headers[SESSION_HEADER] = token
+    return household, actor, member.role == "owner"
 
 
 Identity = Annotated[tuple[Household, int, bool], Depends(principal)]
@@ -127,7 +203,7 @@ class Action(BaseModel):
     version_id: str | None = Field(None, min_length=1, max_length=36)
 
 
-async def entries(session, household, cycle, *, q="", kind="", offset=0, size=50):
+async def entries(session, household, cycle, *, actor=None, q="", kind="", offset=0, size=50):
     entry = LedgerEntry
     query = (
         select(entry, Category.name, BankTransfer)
@@ -163,6 +239,15 @@ async def entries(session, household, cycle, *, q="", kind="", offset=0, size=50
         )
     ).all()
     refunds = await refunded_amounts(session, household.id, [row.id for row, _, _ in rows])
+    authors = dict(
+        (
+            await session.execute(
+                select(Member.telegram_user_id, Member.display_name).filter_by(
+                    household_id=household.id
+                )
+            )
+        ).all()
+    )
     ids = {row.receipt_id for row, _, _ in rows[:size] if row.receipt_id}
     details = {}
     if ids:
@@ -206,6 +291,11 @@ async def entries(session, household, cycle, *, q="", kind="", offset=0, size=50
             dict(
                 **metadata,
                 id=row.id,
+                author=(
+                    "Вы"
+                    if actor and row.created_by_user_id == actor
+                    else authors.get(row.created_by_user_id) or "Участник семьи"
+                ),
                 title=row.description,
                 kind=kind,
                 category=category,
@@ -236,14 +326,14 @@ async def history(
     kind: Literal["", "refund", "expense", "saving", "goal_expense", "income"] = "",
     offset: Annotated[int, Query(ge=0)] = 0,
 ):
-    family, _, _ = user
+    family, actor, _ = user
     async with request.app.state.deps.session_factory() as session:
         cycle = await session.scalar(
             select(BudgetCycle).where(
                 BudgetCycle.household_id == family.id, BudgetCycle.status == "open"
             )
         )
-        return await entries(session, family, cycle, q=q, kind=kind, offset=offset)
+        return await entries(session, family, cycle, actor=actor, q=q, kind=kind, offset=offset)
 
 
 @router.get("/state")
@@ -271,6 +361,13 @@ async def state(request: Request, user: Identity):
             .order_by(SavingsGoal.next_due_date, SavingsGoal.name)
         )
         plan = family.spending_plan or {}
+        members = list(
+            await session.scalars(
+                select(Member)
+                .filter_by(household_id=family.id, active=True)
+                .order_by(Member.created_at, Member.id)
+            )
+        )
         paid = await purchase_payments(session, family)
         messages = []
         for item in await turns(session, family.id, actor):
@@ -282,6 +379,13 @@ async def state(request: Request, user: Identity):
             )
         return dict(
             owner=owner,
+            family_name=family.name,
+            member_count=len(members),
+            members=[
+                dict(name=m.display_name or "Участник семьи", me=m.telegram_user_id == actor)
+                for m in members
+            ],
+            **savings_progress(family, cycle, current),
             today=today,
             start=cycle.start_date,
             end=cycle.end_date,
@@ -294,7 +398,7 @@ async def state(request: Request, user: Identity):
             saved=current.get("goal_contribution", 0),
             planned_income=cycle.expected_income_kzt if plan.get("income") else None,
             all_spent=all_time.get("expense", 0) + all_time.get("goal_expense", 0),
-            entries=(await entries(session, family, cycle, size=10))["entries"],
+            entries=(await entries(session, family, cycle, size=10, actor=actor))["entries"],
             categories=[dict(key=c.key, name=c.name) for c in categories],
             goals=[
                 dict(

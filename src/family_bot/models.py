@@ -73,6 +73,17 @@ class Member(Base, TimestampMixin):
     household: Mapped[Household] = relationship(back_populates="members")
 
 
+class MiniSession(Base):
+    """One authenticated Telegram WebView. Only token digests are stored."""
+
+    __tablename__ = "mini_sessions"
+
+    token_digest: Mapped[str] = mapped_column(String(64), primary_key=True)
+    launch_digest: Mapped[str] = mapped_column(String(64))
+    member_id: Mapped[str] = mapped_column(ForeignKey("members.id", ondelete="CASCADE"))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
 class Category(Base, TimestampMixin):
     __tablename__ = "categories"
     __table_args__ = (UniqueConstraint("household_id", "key"),)

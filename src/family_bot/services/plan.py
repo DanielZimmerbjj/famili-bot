@@ -115,6 +115,25 @@ async def totals(session: AsyncSession, household_id: str, cycle_id: str | None 
     return dict(rows.all())
 
 
+def savings_progress(
+    household: Household, cycle: BudgetCycle, amounts: dict[str, Decimal]
+) -> dict[str, Decimal | None]:
+    """Compare this cycle's actual deposits with the plan, never the cash balance."""
+    budget = cycle.spending_limit_kzt
+    income = cycle.expected_income_kzt
+    if not (household.spending_plan or {}).get("income") or not budget or income is None:
+        return dict(savings_plan=None, savings_left=None, savings_excess=None, income_gap=None)
+    zero = Decimal(0)
+    target = max(zero, income - budget)
+    saved = amounts.get("goal_contribution", zero)
+    return dict(
+        savings_plan=target,
+        savings_left=max(zero, target - saved),
+        savings_excess=max(zero, saved - target),
+        income_gap=max(zero, budget - income),
+    )
+
+
 async def purchase_payments(session: AsyncSession, household: Household) -> dict[str, Decimal]:
     """Count paid purchases toward milestones but never toward spendable savings."""
     purchases = [

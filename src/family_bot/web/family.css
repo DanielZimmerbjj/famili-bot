@@ -1,0 +1,77 @@
+.family-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  margin-right: auto;
+}
+.family-heading { min-width: 0; }
+.family-link {
+  position: relative;
+  max-width: 100%;
+  min-height: 22px;
+  gap: 4px;
+  color: var(--accent);
+  font-size: .8125rem;
+  font-weight: 500;
+  white-space: nowrap;
+  vertical-align: top;
+  border-radius: 4px;
+}
+.family-link::before { content: ""; position: absolute; inset: -16px 0 -6px; }
+.family-link span:first-child { overflow: hidden; text-overflow: ellipsis; }
+.family-link span + span { flex-shrink: 0; }
+.family-link svg { margin-left: -3px; }
+
+.savings-heading { min-height: 44px; }
+.period-savings .savings-heading { flex-wrap: wrap; gap: 4px 12px; }
+.savings-period { color: var(--muted); font-size: .875rem; }
+.savings-totals {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}
+.savings-totals > div { display: block; padding: 0; }
+.savings-totals dt, .savings-details { font-size: .875rem; }
+.savings-totals dd { text-align: inherit; font-size: 1.125rem; margin-top: 2px; }
+.savings-totals > div:last-child { text-align: right; }
+.savings-progress { display: block; margin-top: 12px; }
+.savings-status { margin-top: 10px; font-size: .9375rem; }
+.savings-status strong { display: inline-block; max-width: 100%; color: var(--ink); font-weight: 600; }
+.savings-details { margin-top: 2px; }
+.savings-details:not([open]) { margin-bottom: -10px; }
+.savings-details summary {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 44px;
+  color: var(--accent);
+  font-weight: 550;
+  cursor: pointer;
+  list-style: none;
+}
+.savings-details summary::-webkit-details-marker { display: none; }
+.savings-details summary svg { transform: rotate(90deg); }
+.savings-details[open] summary svg { transform: rotate(-90deg); }
+.savings-details dl { border-top: 1px solid var(--rule); }
+.savings-details dl > div { flex-wrap: wrap; gap: 2px 8px; padding-top: 8px; }
+.savings-details dd { margin-left: auto; }
+.savings-details p { margin-top: 10px; }
+@media (hover: hover) {
+  .family-link:hover, .savings-details summary:hover { color: var(--ink); }
+}
+@media (max-width: 810px) {
+  .family-brand > svg { width: 34px; height: 34px; }
+  .savings-heading h2 { font-size: 1.125rem; }
+  .savings-totals { margin-top: 4px; }
+  .savings-totals dd { font-size: 1.0625rem; }
+}
+@media (max-width: 359px) {
+  .family-brand { gap: 6px; }
+  .family-brand > svg { width: 30px; height: 30px; }
+  .family-link { font-size: .75rem; }
+  .savings-heading h2 { font-size: 1rem; }
+  .savings-heading .link, .savings-status { font-size: .875rem; }
+  .savings-totals dd { font-size: 1rem; }
+}

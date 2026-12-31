@@ -22,6 +22,10 @@
   let audioDraft;
   let photo;
   let refreshSequence = 0;
+  let sessionKey = '';
+  // Telegram can restore the same WebView after iOS discarded its JS context.
+  // A session works only alongside the signed launch that opened this tab.
+  try { sessionKey = sessionStorage.getItem('budget-session') || ''; } catch {}
   const history = { q: '', kind: '', entries: [], more: false, sequence: 0 };
   let searchTimer;
 
@@ -221,17 +225,10 @@
         </div>
         <button class="link transfer-action" data-action="transfer">${icon('transfer', 18)}Перевод или снятие</button>
       </div>
+      ${window.familySavings({ state, money, esc, icon, dateText, overview: true })}
       <section class="panel journal">
         <div class="row"><h2>Последние операции</h2><button class="link" data-page="history">Все ${icon('next', 16)}</button></div>
         ${journal(state.entries.slice(0, 6))}
-      </section>
-      <section class="income-summary panel">
-        <div class="row"><h2>За период</h2><button class="link" data-page="goals">Цели ${icon('next', 16)}</button></div>
-        <dl>
-          ${state.planned_income != null ? `<div><dt>План доходов</dt><dd>${money(state.planned_income)}</dd></div>` : ''}
-          <div><dt>Доходы</dt><dd>${money(state.income)}</dd></div>
-          <div><dt>Отложили</dt><dd>${money(state.saved)}</dd></div>
-        </dl>
       </section>
     </div>`;
   }
@@ -262,7 +259,7 @@
     const subtitle = entry.kind === 'expense' && entry.category && entry.category !== title ? entry.category : kindLabel[entry.kind];
     return `<li><button class="operation" data-action="entry" data-id="${esc(entry.id)}">
       <span class="pic ${pic}">${icon(pic, 21)}</span>
-      <span class="description"><b>${entry.transfer ? transferTitle(entry.transfer) : esc(title)}</b><small>${entry.transfer ? transferCost(entry.transfer) : esc(subtitle)}</small></span>
+      <span class="description"><b>${entry.transfer ? transferTitle(entry.transfer) : esc(title)}</b><small>${entry.author ? esc(entry.author) + " · " : ""}${entry.transfer ? transferCost(entry.transfer) : esc(subtitle)}</small></span>
       ${entryPrice(entry)}
       ${icon('next', 15)}
     </button></li>`;
@@ -408,6 +405,7 @@
     const groups = Array.from(years, ([year, goals]) => goalYear(year, goals)).join('');
     return `<div class="expanded goals">
       <div class="row"><h2>Цели</h2><button class="primary" data-action="goal">${icon('plus', 18)}Новая цель</button></div>
+      ${window.familySavings({ state, money, esc, icon, dateText, overview: false })}
       ${groups || `<div class="panel empty">${icon('goals', 36)}<h3>На что хотите накопить?</h3>
         <p>Задайте сумму и срок. Каждое пополнение будет видно в истории.</p></div>`}
       ${state.owner ? '<input type="file" id="plan" accept=".json,application/json" hidden><button class="link wide" data-action="plan">Загрузить план</button>' : ''}
@@ -437,6 +435,7 @@
   function render() {
     history.sequence++;
     clearTimeout(searchTimer);
+    $('#family-label').innerHTML = window.familyLabel({ state, esc, icon });
     nav.hidden = false;
     for (const item of nav.children) {
       if (item.dataset.page === page) item.setAttribute('aria-current', 'page');
@@ -460,7 +459,7 @@
     openDialog(entry.transfer ? 'Перевод или снятие' : kindLabel[entry.kind], `
       <div class="entry-details">
         <h3>${entry.transfer ? transferTitle(entry.transfer) : esc(title)}</h3>
-        <p>${esc(dateText(entry.date, true))}${subtitle ? ` · ${esc(subtitle)}` : ''}</p>
+        <p>${entry.author ? esc(entry.author) + " · " : ""}${esc(dateText(entry.date, true))}${subtitle ? ` · ${esc(subtitle)}` : ''}</p>
         ${entryPrice(entry)}
         ${entry.transfer ? window.familyTransferDetails(entry.transfer) : ''}
         ${entry.receipt_text ? `<p class="receipt-text">${esc(entry.receipt_text)}</p>` : ''}
@@ -703,9 +702,10 @@
       <button class="secondary wide" data-action="close">Готово</button>`);
   }
 
-  async function api(path, payload) {
+  async function api(path, payload, retry = true) {
     const form = payload instanceof FormData;
     const headers = { 'X-Telegram-Init-Data': telegram?.initData || '' };
+    if (sessionKey) headers['X-Mini-Session'] = sessionKey;
     if (payload && !form) headers['Content-Type'] = 'application/json';
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), payload ? 95000 : 20000);
@@ -715,14 +715,31 @@
         headers, cache: 'no-store', signal: controller.signal,
         body: form ? payload : JSON.stringify(payload),
       });
-      const result = await response.json();
+      const nextKey = response.headers.get('X-Mini-Session');
+      if (response.ok && nextKey) {
+        sessionKey = nextKey;
+        try { sessionStorage.setItem('budget-session', nextKey); } catch {}
+      }
+      const result = await response.json().catch(() => null);
+      if (response.ok && result == null) throw new SyntaxError();
       if (!response.ok) {
-        const error = new Error(typeof result.detail === 'string' ? result.detail : 'Не удалось выполнить запрос.');
+        const fallback = response.status === 401
+          ? 'Срок входа истёк. Откройте бюджет снова из Telegram.'
+          : 'Сервер временно недоступен. Повторите запрос.';
+        const error = new Error(typeof result?.detail === 'string' ? result.detail : fallback);
+        error.status = response.status;
         error.rejected = response.status >= 400 && response.status < 500 && response.status !== 408;
         throw error;
       }
       return result;
     } catch (error) {
+      // After suspension the first connection can be stale. Replay the exact same
+      // request_id so a response lost after a successful write cannot double it.
+      const safe = !payload || (form ? payload.has('request_id') : payload.request_id);
+      if (retry && safe && (error instanceof TypeError || [502, 504].includes(error.status))) {
+        await new Promise(resolve => setTimeout(resolve, 650));
+        return api(path, payload, false);
+      }
       if (error.name === 'AbortError' || error instanceof TypeError || error instanceof SyntaxError) {
         throw new Error('Нет ответа от сервера. Проверьте соединение и повторите запрос.');
       }
@@ -730,6 +747,47 @@
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  let syncTimer;
+  let syncing = false;
+  let suspended = false;
+  const canSync = () => !suspended && !document.hidden && !dialog.open && !request &&
+    !recording && !photo && !$('.refresh').disabled;
+
+  async function syncFamily() {
+    if (syncing || !canSync()) return;
+    if (!state) return refresh();
+    const sequence = refreshSequence;
+    syncing = true;
+    try {
+      const latest = await api('/state');
+      if (sequence !== refreshSequence || !canSync()) return;
+      const changed = JSON.stringify(state) !== JSON.stringify(latest);
+      if (!changed) return;
+      // Keep the active composer, selected file, history filters and expanded rows intact.
+      if (page === 'chat' && (draft || document.activeElement === $('#message'))) return;
+      if (page === 'history' && (document.activeElement?.closest('.filters') ||
+          history.entries.length > 50 || $('#results')?.hasAttribute('aria-busy'))) return;
+      const expanded = $('.savings-details')?.open;
+      const scroll = window.scrollY;
+      state = latest;
+      render();
+      if (expanded && $('.savings-details')) $('.savings-details').open = true;
+      window.scrollTo(0, scroll);
+    } catch (error) {
+      if (sequence === refreshSequence && canSync() && [401, 403].includes(error.status)) {
+        showNotice(error.message, { error: true });
+      }
+    } finally {
+      syncing = false;
+    }
+  }
+
+  function onResume() {
+    suspended = false;
+    clearTimeout(syncTimer);
+    syncTimer = setTimeout(syncFamily, 150);
   }
 
   async function refresh(answer = '') {
@@ -960,6 +1018,13 @@
     const id = button.closest('[data-id]')?.dataset.id;
     const action = button.dataset.action;
     switch (action) {
+      case 'family':
+        openDialog(state.family_name || 'Моя семья', `
+          <p>У всех участников один бюджет, общая история операций и цели. Переписку с помощником каждый видит только свою.</p>
+          <dl>${(state.members || []).map(member => `<div><dt>${esc(member.name)}</dt><dd>${member.me ? 'Вы' : 'В семье'}</dd></div>`).join('')}</dl>
+          ${state.member_count === 1 ? '<p>Чтобы подключиться, второму участнику нужно нажать «Открыть бюджет» в вашей группе. Если Telegram не подтвердит участие, напишите в группе «Бюджет» и нажмите кнопку ещё раз.</p>' : ''}
+          <button class="primary wide" data-action="close">Понятно</button>`);
+        break;
       case 'refresh': refresh(); break;
       case 'dismiss': notice.hidden = true; break;
       case 'voice': startVoice(); break;
@@ -1084,6 +1149,14 @@
     closeDialog();
   });
   window.addEventListener('pagehide', () => { if (recording) closeDialog(); });
+  window.addEventListener('pageshow', event => { if (event.persisted) onResume(); });
+  window.addEventListener('online', onResume);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) onResume(); });
+  if (telegram?.isVersionAtLeast?.('8.0')) {
+    telegram.onEvent('activated', onResume);
+    telegram.onEvent('deactivated', () => { suspended = true; });
+  }
+  setInterval(syncFamily, 20000);
 
   // iOS WebViews resize the visible viewport for the keyboard, but may leave 100dvh unchanged.
   function updateViewport() {

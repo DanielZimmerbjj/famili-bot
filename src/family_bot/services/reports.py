@@ -13,7 +13,7 @@ from sqlalchemy import and_, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from family_bot.models import BudgetCycle, Category, Household, LedgerEntry, SavingsGoal
-from family_bot.services.plan import budget_line, purchase_payments, totals
+from family_bot.services.plan import budget_line, purchase_payments, savings_progress, totals
 from family_bot.services.rates import RateService
 from family_bot.services.receipts import format_money
 
@@ -167,6 +167,21 @@ def _savings(amounts: dict) -> str:
     return f"Отложили на цели {saved} ₸ · потратили из накоплений {spent} ₸"
 
 
+def _savings_plan(household: Household, cycle: BudgetCycle, amounts: dict) -> str:
+    progress = savings_progress(household, cycle, amounts)
+    target = progress["savings_plan"]
+    if target is None:
+        return "План накоплений не задан."
+    line = f"План накоплений {format_money(target)} ₸"
+    if gap := progress["income_gap"]:
+        return f"{line} · плановый доход ниже бюджета на {format_money(gap)} ₸"
+    if left := progress["savings_left"]:
+        return f"{line} · осталось отложить <b>{format_money(left)} ₸</b>"
+    if excess := progress["savings_excess"]:
+        return f"{line} · сверх плана {format_money(excess)} ₸"
+    return f"{line} · план выполнен" if target else line
+
+
 async def build_report(
     session: AsyncSession,
     rate_service: RateService,
@@ -197,6 +212,7 @@ async def build_report(
         await budget_line(session, cycle.id),
         income,
         _savings(amounts),
+        _savings_plan(household, cycle, amounts),
     ]
     if local_date > cycle.end_date and cycle.status == "open":
         lines.append("Месяц всё ещё открыт. Закройте его вручную, когда будете готовы.")
@@ -226,7 +242,10 @@ async def build_spending_answer(
         amounts = dict(rows.all())
         if focus == "income":
             return f"{label} получили <b>{format_money(amounts.get('income'))} ₸</b>."
-        return await _with_goals(session, household.id, [label, _savings(amounts)])
+        lines = [label, _savings(amounts)]
+        if period == "current_cycle":
+            lines.append(_savings_plan(household, cycle, amounts))
+        return await _with_goals(session, household.id, lines)
 
     if category_key:
         filters.append(Category.key == category_key)

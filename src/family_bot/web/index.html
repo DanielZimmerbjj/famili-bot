@@ -6,16 +6,18 @@
   <meta name="theme-color" content="#050507">
   <meta name="color-scheme" content="dark">
   <title>Семейный бюджет</title>
-  <link rel="stylesheet" href="/app/app.css?v=coin-1">
-  <link rel="stylesheet" href="/app/transfer.css?v=coin-1">
+  <link rel="stylesheet" href="/app/app.css?v=family-2">
+  <link rel="stylesheet" href="/app/transfer.css?v=family-2">
+  <link rel="stylesheet" href="/app/family.css?v=family-2">
   <script src="https://telegram.org/js/telegram-web-app.js" defer></script>
-  <script src="/app/transfer.js?v=coin-1" defer></script>
-  <script src="/app/app.js?v=coin-1" defer></script>
+  <script src="/app/transfer.js?v=family-2" defer></script>
+  <script src="/app/family.js?v=family-2" defer></script>
+  <script src="/app/app.js?v=family-2" defer></script>
 </head>
 <body>
   <header>
     <div class="frame bar">
-      <h1>
+      <div class="family-brand">
         <svg viewBox="6 6 108 108" width="36" height="36" aria-hidden="true">
           <defs>
             <linearGradient id="metal" x2=".85" y2=".62">
@@ -65,8 +67,11 @@
           </defs>
           <use href="#budget-coin"/>
         </svg>
-        Семейный бюджет
-      </h1>
+        <div class="family-heading">
+          <h1>Семейный бюджет</h1>
+          <div id="family-label"></div>
+        </div>
+      </div>
       <nav aria-label="Разделы" hidden></nav>
       <button type="button" data-action="refresh" class="square refresh" aria-label="Обновить данные" title="Обновить данные" disabled></button>
     </div>

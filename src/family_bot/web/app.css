@@ -301,6 +301,8 @@ dd { text-align: end; font-weight: 600; overflow-wrap: anywhere; }
 .pic.sport, .pic.phone { background: #312342; color: #d59aff; }
 .description b, .description small { overflow-wrap: anywhere; display: block; }
 .description b { font-weight: 580; }
+.description { min-width: 0; }
+.description small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 small { display: block; font-size: .875rem; font-weight: 400; margin-top: 2px; }
 .price { display: block; text-align: right; font-weight: 620; letter-spacing: -.01em; overflow-wrap: anywhere; }
 .price.positive { color: var(--accent); }
